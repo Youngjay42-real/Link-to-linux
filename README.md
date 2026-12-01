@@ -6,6 +6,12 @@
 
 <p align="center"><strong>Connect your Android phone and Linux desktop.</strong></p>
 
+<p align="center">
+  <a href="https://github.com/Youngjay42-real/Link-to-linux/releases">
+    <img alt="GitHub release downloads" src="https://img.shields.io/github/downloads/Youngjay42-real/Link-to-linux/total?label=downloads&color=2ea44f">
+  </a>
+</p>
+
 Link to Linux is an Android companion and GTK desktop app for sharing selected phone features with a Linux computer over a local network. The project is built by **Young Jay** at **YoungTechsperts** and is inspired by Microsoft Link to Windows. It is an independent project and is not affiliated with Microsoft.
 
 ## Features
