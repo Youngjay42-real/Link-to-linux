@@ -38,6 +38,7 @@ _PAGE_META: tuple[tuple[str, str, str], ...] = (
     ("notifications", "Notifications", "preferences-system-notifications-symbolic"),
     ("clipboard", "Clipboard", "edit-copy-symbolic"),
     ("remote", "Remote input", "input-mouse-symbolic"),
+    ("screen", "Screen", "video-display-symbolic"),
     ("settings", "Settings", "emblem-system-symbolic"),
     ("about", "About", "help-about-symbolic"),
 )
@@ -50,6 +51,7 @@ _PAGE_SUBTITLES = {
     "notifications": "Opt-in notification forwarding",
     "clipboard": "Opt-in text clipboard sharing",
     "remote": "Phone touchpad and keyboard",
+    "screen": "Phone screen on this desktop",
     "settings": "Downloads and preferences",
     "about": "Version and project links",
 }
@@ -80,6 +82,11 @@ class LinkToLinuxWindow:
         self.model.pairing_server.add_status_listener(self._on_phone_status)
         self.model.pairing_server.add_file_listener(self._on_file_received)
         self.model.pairing_server.add_file_sent_listener(self._on_desktop_file_sent)
+        self.model.pairing_server.add_mirror_listener(self._on_mirror_frame)
+        self._mirror_picture: Any = None
+        self._mirror_status: Any = None
+        self._mirror_pending: bytes | None = None
+        self._mirror_lock = threading.Lock()
         self.model.pairing_server.add_transfer_progress_listener(self._on_transfer_progress)
         self.model.pairing_server.add_clipboard_listener(self._on_phone_clipboard)
         self.model.pairing_server.add_notification_listener(self._on_phone_notification)
@@ -639,6 +646,7 @@ class LinkToLinuxWindow:
             "notifications": self._notifications_page,
             "clipboard": self._clipboard_page,
             "remote": self._remote_input_page,
+            "screen": self._screen_page,
             "settings": self._settings_page,
             "about": self._about_page,
         }
@@ -1384,6 +1392,67 @@ class LinkToLinuxWindow:
             if self._clipboard_status_row is not None:
                 self._clipboard_status_row.set_subtitle("Clipboard sharing is off")
         self._update_home_status()
+
+    def _screen_page(self) -> Any:
+        page, _heading = self._page("Screen", "Show the paired phone on this desktop. Sharing stays off until you allow it.")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        label = Gtk.Label(label="Allow the paired phone to share its screen", xalign=0)
+        label.set_hexpand(True)
+        label.set_wrap(True)
+        switch = Gtk.Switch()
+        switch.set_active(self.model.settings.screen_share_enabled)
+        switch.set_valign(Gtk.Align.CENTER)
+        def toggled(widget: Any, _pspec: Any) -> None:
+            self.model.set_screen_share_enabled(widget.get_active())
+            if not widget.get_active() and self._mirror_status is not None:
+                self._mirror_status.set_text("Screen sharing is off.")
+
+        switch.connect("notify::active", toggled)
+        row.append(label)
+        row.append(switch)
+        page.append(row)
+        status = Gtk.Label(label="Waiting for the phone.", xalign=0)
+        status.add_css_class("dim-label")
+        status.set_wrap(True)
+        self._mirror_status = status
+        page.append(status)
+        picture = Gtk.Picture()
+        picture.set_can_shrink(True)
+        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        picture.set_size_request(-1, 420)
+        self._mirror_picture = picture
+        frame = Gtk.Frame()
+        frame.set_child(picture)
+        page.append(frame)
+        return page
+
+    def _on_mirror_frame(self, jpeg: bytes) -> None:
+        with self._mirror_lock:
+            queued = self._mirror_pending is not None
+            self._mirror_pending = jpeg
+        if not queued:
+            GLib.idle_add(self._show_mirror_frame)
+
+    def _show_mirror_frame(self) -> bool:
+        with self._mirror_lock:
+            jpeg = self._mirror_pending
+            self._mirror_pending = None
+        picture = self._mirror_picture
+        if jpeg is None or picture is None or GdkPixbuf is None or Gdk is None:
+            return False
+        try:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+            loader.write(jpeg)
+            loader.close()
+            pixbuf = loader.get_pixbuf()
+            if pixbuf is not None:
+                picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            if self._mirror_status is not None:
+                self._mirror_status.set_text("Receiving the phone screen.")
+        except Exception:
+            if self._mirror_status is not None:
+                self._mirror_status.set_text("The latest screen frame could not be shown.")
+        return False
 
     def _remote_input_page(self) -> Any:
         page = Adw.PreferencesPage(title="Remote input")

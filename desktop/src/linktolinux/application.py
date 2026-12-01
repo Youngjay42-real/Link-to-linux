@@ -49,6 +49,7 @@ class LinkToLinuxApplication:
             remote_input_enabled=lambda: self.settings.remote_input_enabled and self.remote_input.available,
             on_remote_input=self.remote_input.perform,
             download_directory=lambda: self.settings.download_directory,
+            screen_share_enabled=lambda: self.settings.screen_share_enabled,
         )
         self.settings.paired_devices.update(self.pairing_server.trusted_devices)
         self.pairing_server.auto_load_phone_photos = self.settings.auto_load_phone_photos
@@ -77,6 +78,12 @@ class LinkToLinuxApplication:
     def set_remote_input_enabled(self, enabled: bool) -> None:
         self.settings.remote_input_enabled = bool(enabled and self.remote_input.available)
         self.settings.save()
+
+    def set_screen_share_enabled(self, enabled: bool) -> None:
+        self.settings.screen_share_enabled = bool(enabled)
+        self.settings.save()
+        if not enabled:
+            self.pairing_server.stop_mirror()
 
     def set_download_directory(self, directory: str) -> None:
         self.settings.download_directory = directory

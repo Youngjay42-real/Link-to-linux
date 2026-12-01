@@ -88,6 +88,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -282,7 +283,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
     val primaryTabs = listOf("Home", "Devices", "Remote", "Files", "More")
-    val moreDestinations = listOf("Photos", "Notifications", "Clipboard", "Settings", "About")
+    val moreDestinations = listOf("Photos", "Screen", "Notifications", "Clipboard", "Settings", "About")
     BackHandler(enabled = page != "Home" || fullRemoteMode) {
         when {
             fullRemoteMode -> fullRemoteMode = false
@@ -527,6 +528,12 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     onNavigate = { page = it }
                 )
                 "More" -> MorePage(onNavigate = { page = it })
+                "Screen" -> ScreenSharePage(
+                    connected = connected,
+                    allowed = desktopStatus?.screenShareEnabled == true,
+                    host = host,
+                    fingerprint = fingerprint,
+                )
                 "Devices" -> PairingPage(
                     host = host, onHostChange = { host = it },
                     port = port, onPortChange = { port = it },
@@ -998,6 +1005,7 @@ private fun DestinationIcon(destination: String) {
         "Remote" -> Icon(painterResource(R.drawable.ic_nav_remote), contentDescription = destination)
         "More" -> Icon(Icons.Filled.Menu, contentDescription = destination)
         "Photos" -> Icon(painterResource(R.drawable.ic_nav_photos), contentDescription = destination)
+        "Screen" -> Icon(Icons.Filled.Phone, contentDescription = destination)
         "Notifications" -> Icon(Icons.Filled.Notifications, contentDescription = destination)
         "Clipboard" -> Icon(painterResource(R.drawable.ic_nav_clipboard), contentDescription = destination)
         "Settings" -> Icon(Icons.Filled.Settings, contentDescription = destination)
@@ -1340,10 +1348,52 @@ private fun SettingsPage(darkMode: Boolean, onDarkModeChanged: (Boolean) -> Unit
 }
 
 @Composable
+private fun ScreenSharePage(connected: Boolean, allowed: Boolean, host: String, fingerprint: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val message by ScreenShareStatus.message
+    val active by ScreenShareStatus.active
+    val projectionManager = context.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+    val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            ScreenShareStatus.message.value = "Screen sharing was cancelled."
+            return@rememberLauncherForActivityResult
+        }
+        val intent = Intent(context, ScreenShareService::class.java)
+            .putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
+            .putExtra(ScreenShareService.EXTRA_DATA, data)
+            .putExtra(ScreenShareService.EXTRA_HOST, host.trim())
+            .putExtra(ScreenShareService.EXTRA_FINGERPRINT, fingerprint)
+        context.startForegroundService(intent)
+    }
+    PageHeader("Screen", "Show this phone on the paired Linux desktop.")
+    SectionCard(
+        if (active) "Sharing" else "Not sharing",
+        when {
+            !connected -> "Connect to the desktop first."
+            !allowed -> "Turn on screen sharing in the desktop app, then start it here. Android will ask before anything is captured."
+            else -> message
+        },
+    )
+    Button(
+        onClick = { captureLauncher.launch(projectionManager.createScreenCaptureIntent()) },
+        enabled = connected && allowed && !active && host.isNotBlank() && fingerprint.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text("Share screen") }
+    if (active) {
+        Button(
+            onClick = { context.startService(Intent(context, ScreenShareService::class.java).setAction(ScreenShareService.ACTION_STOP)) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Stop sharing") }
+    }
+}
+
+@Composable
 private fun MorePage(onNavigate: (String) -> Unit) {
     PageHeader("More", "Photos, sharing options, and app settings.")
     listOf(
         "Photos" to "Share photos you choose",
+        "Screen" to "Show this phone on the desktop",
         "Notifications" to "Forward selected notifications",
         "Clipboard" to "Share plain text when enabled",
         "Settings" to "Appearance and downloads",
@@ -1510,6 +1560,7 @@ data class DesktopStatus(
     val storageFreeBytes: Long,
     val remoteInputAvailable: Boolean,
     val remoteInputEnabled: Boolean,
+    val screenShareEnabled: Boolean,
 ) {
     companion object {
         fun fromJson(value: JSONObject) = DesktopStatus(
@@ -1521,6 +1572,7 @@ data class DesktopStatus(
             storageFreeBytes = value.optLong("storage_free_bytes"),
             remoteInputAvailable = value.optBoolean("remote_input_available"),
             remoteInputEnabled = value.optBoolean("remote_input_enabled"),
+            screenShareEnabled = value.optBoolean("screen_share_enabled"),
         )
     }
 }

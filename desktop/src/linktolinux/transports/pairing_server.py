@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from linktolinux.services.mirror_video import MirrorVideoSession
+
 
 PAIRING_PORT = 44888
 PAIRING_TTL_SECONDS = 180
@@ -144,6 +146,7 @@ class DesktopPairingServer:
         remote_input_enabled: Callable[[], bool] | None = None,
         on_remote_input: Callable[..., None] | None = None,
         download_directory: Callable[[], str] | None = None,
+        screen_share_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self.on_paired = on_paired
         self.desktop_name = desktop_name
@@ -155,6 +158,10 @@ class DesktopPairingServer:
         self.remote_input_enabled = remote_input_enabled or (lambda: False)
         self.on_remote_input = on_remote_input
         self.download_directory = download_directory or (lambda: str(Path.home() / "Downloads"))
+        self.screen_share_enabled = screen_share_enabled or (lambda: False)
+        self.mirror_listeners: list[Callable[[bytes], None]] = []
+        self._mirror: MirrorVideoSession | None = None
+        self._mirror_lock = threading.Lock()
         self.pairing_listeners: list[Callable[[str, str], None]] = []
         self.status_listeners: list[Callable[[str, dict], None]] = []
         self.file_listeners: list[Callable[[dict], None]] = []
@@ -260,6 +267,13 @@ class DesktopPairingServer:
                         self._reply({"kind": "pairing.reject", "message": "Invalid request."})
                         return
                     request = json.loads(raw.decode("utf-8"))
+                    if isinstance(request, dict) and request.get("kind") == "mirror.hello":
+                        session = owner.take_mirror(request.get("token"))
+                        if session is None:
+                            self._reply({"kind": "mirror.reject", "message": "Screen sharing was not requested."})
+                            return
+                        session.read_until_stopped(self.rfile, self.connection)
+                        return
                     if (
                         not isinstance(request, dict)
                         or request.get("kind") != "pairing.request"
@@ -347,6 +361,7 @@ class DesktopPairingServer:
                     desktop_status = _desktop_status(owner.desktop_name)
                     desktop_status["remote_input_available"] = owner.remote_input_available()
                     desktop_status["remote_input_enabled"] = owner.remote_input_enabled()
+                    desktop_status["screen_share_enabled"] = owner.screen_share_enabled()
                     self._reply({
                         "kind": "pairing.accept",
                         "protocol_version": "1.0.0",
@@ -616,6 +631,7 @@ class DesktopPairingServer:
             desktop_status = _desktop_status(self.desktop_name)
             desktop_status["remote_input_available"] = self.remote_input_available()
             desktop_status["remote_input_enabled"] = self.remote_input_enabled()
+            desktop_status["screen_share_enabled"] = self.screen_share_enabled()
             response["desktop_status"] = desktop_status
             response["ring_phone"] = ring_phone
             response["phone_ring_active"] = phone_ring_active
@@ -968,8 +984,63 @@ class DesktopPairingServer:
         if kind == "file.cancel":
             self._discard_transfer(transfer)
             return {"kind": "file.cancelled"}
+        if kind == "mirror.start":
+            return self._begin_mirror(message)
+        if kind == "mirror.stop":
+            self.stop_mirror()
+            return {"kind": "mirror.stopped"}
 
         raise ValueError("Unsupported live-session message.")
+
+    def add_mirror_listener(self, listener: Callable[[bytes], None]) -> None:
+        self.mirror_listeners.append(listener)
+
+    def stop_mirror(self) -> None:
+        with self._mirror_lock:
+            session, self._mirror = self._mirror, None
+        if session is not None:
+            session.stop()
+
+    def _begin_mirror(self, message: dict) -> dict:
+        if not self.screen_share_enabled():
+            return {"kind": "mirror.reject", "message": "Screen sharing is turned off on this desktop."}
+        if self._server is None or self._tls_context is None:
+            return {"kind": "mirror.reject", "message": "Screen sharing is not ready."}
+        try:
+            width = int(message.get("width", 0))
+            height = int(message.get("height", 0))
+        except (TypeError, ValueError):
+            return {"kind": "mirror.reject", "message": "Unsupported screen size."}
+        if width < 160 or height < 160 or width > 1920 or height > 1920:
+            return {"kind": "mirror.reject", "message": "Unsupported screen size."}
+        self.stop_mirror()
+        token = secrets.token_urlsafe(18)
+        session = MirrorVideoSession(token, self._publish_mirror_frame)
+        with self._mirror_lock:
+            self._mirror = session
+        return {
+            "kind": "mirror.accept",
+            "port": PAIRING_PORT,
+            "token": token,
+            "codec": "jpeg",
+            "width": width,
+            "height": height,
+        }
+
+    def take_mirror(self, token: object) -> MirrorVideoSession | None:
+        with self._mirror_lock:
+            session = self._mirror
+            if session is None or session.attached or not session.matches(token):
+                return None
+            session.attached = True
+            return session
+
+    def _publish_mirror_frame(self, frame: bytes) -> None:
+        for listener in tuple(self.mirror_listeners):
+            try:
+                listener(frame)
+            except Exception:
+                pass
 
     def _discard_transfer(self, transfer: dict) -> None:
         if not transfer:
@@ -990,6 +1061,7 @@ class DesktopPairingServer:
         self.phone_ring_requested = False
         self.phone_ring_active = False
         self.pending_media_command = None
+        self.stop_mirror()
         status = dict(self.latest_status)
         status.update({"connected": False, "device_id": device_id, "last_seen": time.time()})
         self.latest_status = status
@@ -1013,6 +1085,7 @@ class DesktopPairingServer:
                 self.stop()
 
     def stop(self) -> None:
+        self.stop_mirror()
         self._keep_listener = False
         server, self._server = self._server, None
         active_socket, self._active_socket = self._active_socket, None
