@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/Youngjay42-real/Link-to-linux/releases">
-    <img alt="GitHub release downloads" src="https://img.shields.io/github/downloads/Youngjay42-real/Link-to-linux/total?label=downloads&color=2ea44f">
+    <img alt="GitHub release downloads" height="44" src="https://img.shields.io/github/downloads/Youngjay42-real/Link-to-linux/total?label=downloads&color=2ea44f&style=for-the-badge">
   </a>
 </p>
 
