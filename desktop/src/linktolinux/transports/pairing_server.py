@@ -26,9 +26,9 @@ from typing import Callable
 
 PAIRING_PORT = 44888
 PAIRING_TTL_SECONDS = 180
-MAX_REQUEST_BYTES = 96 * 1024
-MAX_TRANSFER_BYTES = 256 * 1024 * 1024
-DESKTOP_CHUNK_BYTES = 48 * 1024
+MAX_REQUEST_BYTES = 384 * 1024
+MAX_TRANSFER_BYTES = 2 * 1024 * 1024 * 1024
+DESKTOP_CHUNK_BYTES = 256 * 1024
 
 
 def _desktop_status(desktop_name: str) -> dict:
@@ -165,6 +165,7 @@ class DesktopPairingServer:
         self._lock = threading.Lock()
         self._server: _PairingTCPServer | None = None
         self._thread: threading.Thread | None = None
+        self._tls_context: ssl.SSLContext | None = None
         self._active_socket: ssl.SSLSocket | None = None
         self._code = ""
         self._expires_at = 0.0
@@ -183,6 +184,10 @@ class DesktopPairingServer:
         self.pending_desktop_files: dict[str, dict] = {}
         self._desktop_files_lock = threading.Lock()
         self.file_sent_listeners: list[Callable[[dict], None]] = []
+        self.transfer_progress_listeners: list[Callable[[dict | None], None]] = []
+        self._transfer_lock = threading.Lock()
+        self._transfer_progress: dict | None = None
+        self._transfer_progress_notified = 0.0
         self.notification_listeners: list[Callable[[dict], None]] = []
         self.phone_photos_listeners: list[Callable[[list[dict]], None]] = []
         self.photo_preview_listeners: list[Callable[[dict], None]] = []
@@ -243,6 +248,7 @@ class DesktopPairingServer:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(str(certificate), str(private_key))
+        self._tls_context = tls
         owner = self
 
         class PairingHandler(socketserver.StreamRequestHandler):
@@ -354,18 +360,30 @@ class DesktopPairingServer:
                         if not raw:
                             break
                         if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
-                            self._reply({"kind": "error", "message": "Message is too large or incomplete."})
+                            self._reply({"kind": "error", "message": "Control message exceeds the size limit."})
                             break
                         try:
                             message = json.loads(raw.decode("utf-8"))
-                            if not isinstance(message, dict):
-                                raise ValueError("Message must be an object.")
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            self._reply({"kind": "error", "message": "Invalid control message."})
+                            continue
+                        if not isinstance(message, dict):
+                            self._reply({"kind": "error", "message": "Control message must be a JSON object."})
+                            continue
+                        try:
                             response = owner._process_session_message(
                                 device_id, device_name.strip(), message, transfer
                             )
-                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError) as error:
+                            request_id = message.get("request_id")
+                            if isinstance(request_id, str):
+                                response["request_id"] = request_id
+                            self._reply(response)
+                        except (ValueError, OSError, RuntimeError) as error:
                             response = {"kind": "error", "message": str(error)[:240]}
-                        self._reply(response)
+                            request_id = message.get("request_id")
+                            if isinstance(request_id, str):
+                                response["request_id"] = request_id
+                            self._reply(response)
                 except (UnicodeDecodeError, json.JSONDecodeError, OSError, ssl.SSLError):
                     return
                 finally:
@@ -379,7 +397,7 @@ class DesktopPairingServer:
                             daemon=True,
                         ).start()
 
-            def _reply(self, response: dict[str, str]) -> None:
+            def _reply(self, response: dict) -> None:
                 self.wfile.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
                 self.wfile.flush()
 
@@ -414,6 +432,55 @@ class DesktopPairingServer:
     def add_file_sent_listener(self, listener: Callable[[dict], None]) -> None:
         self.file_sent_listeners.append(listener)
 
+    def add_transfer_progress_listener(self, listener: Callable[[dict | None], None]) -> None:
+        self.transfer_progress_listeners.append(listener)
+
+    def transfer_progress(self) -> dict | None:
+        with self._transfer_lock:
+            return None if self._transfer_progress is None else dict(self._transfer_progress)
+
+    def _snapshot_transfer(self, transfer: dict) -> dict | None:
+        if not transfer.get("id"):
+            return None
+        outgoing = transfer.get("direction") == "outgoing"
+        offer = transfer.get("offer") if isinstance(transfer.get("offer"), dict) else {}
+        filename = offer.get("filename") if outgoing else transfer.get("filename")
+        done = transfer.get("bytes_read", 0) if outgoing else transfer.get("bytes_written", 0)
+        total = transfer.get("size_expected", -1)
+        return {
+            "direction": "outgoing" if outgoing else "incoming",
+            "filename": filename if isinstance(filename, str) and filename else "File",
+            "transferred": done if isinstance(done, int) else 0,
+            "total": total if isinstance(total, int) else -1,
+            "transfer_id": transfer.get("id", ""),
+        }
+
+    def _set_transfer_progress(self, progress: dict | None, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._transfer_lock:
+            self._transfer_progress = None if progress is None else dict(progress)
+            complete = (
+                progress is not None
+                and isinstance(progress.get("total"), int)
+                and progress["total"] > 0
+                and progress.get("transferred", 0) >= progress["total"]
+            )
+            if not force and not complete and progress is not None and now - self._transfer_progress_notified < 0.1:
+                return
+            self._transfer_progress_notified = now
+            snapshot = None if self._transfer_progress is None else dict(self._transfer_progress)
+        for listener in tuple(self.transfer_progress_listeners):
+            try:
+                listener(snapshot)
+            except Exception:
+                pass
+
+    def _clear_transfer(self, transfer: dict) -> None:
+        had_transfer = bool(transfer.get("id"))
+        transfer.clear()
+        if had_transfer:
+            self._set_transfer_progress(None, force=True)
+
     def add_notification_listener(self, listener: Callable[[dict], None]) -> None:
         self.notification_listeners.append(listener)
 
@@ -445,7 +512,7 @@ class DesktopPairingServer:
             raise ValueError("Choose a regular file.")
         size = path.stat().st_size
         if size > MAX_TRANSFER_BYTES:
-            raise ValueError("Files must be 256 MB or smaller.")
+            raise ValueError("Files must be 2 GB or smaller.")
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         transfer_id = str(uuid.uuid4())
         with self._desktop_files_lock:
@@ -459,6 +526,10 @@ class DesktopPairingServer:
                 "queued_at": time.time(),
             }
         return transfer_id
+
+    def cancel_desktop_file(self, transfer_id: str) -> bool:
+        with self._desktop_files_lock:
+            return self.pending_desktop_files.pop(transfer_id, None) is not None
 
     def queue_clipboard_text(self, text: str | None) -> None:
         if text is not None and len(text.encode("utf-8")) > 64 * 1024:
@@ -718,7 +789,7 @@ class DesktopPairingServer:
             ):
                 raise ValueError("Invalid file name.")
             if type(size) is not int or size < -1 or size > MAX_TRANSFER_BYTES:
-                raise ValueError("File exceeds the 256 MB transfer limit.")
+                raise ValueError("File exceeds the 2 GB transfer limit.")
             if category not in {"file", "photo", "preview"}:
                 raise ValueError("Unsupported transfer category.")
             if category == "preview" and size > 32 * 1024 * 1024:
@@ -727,6 +798,8 @@ class DesktopPairingServer:
                 raise ValueError("Invalid content type.")
             directory = (Path.home() / ".cache" / "linktolinux" / "photo-previews") if category == "preview" else Path(self.download_directory()).expanduser()
             directory.mkdir(parents=True, exist_ok=True)
+            if size >= 0 and shutil.disk_usage(directory).free < size + 64 * 1024 * 1024:
+                raise ValueError("The desktop does not have enough free space for this file.")
             temporary = tempfile.NamedTemporaryFile(
                 prefix=".linktolinux-", suffix=".part", dir=directory, delete=False
             )
@@ -736,6 +809,7 @@ class DesktopPairingServer:
                 "temporary": Path(temporary.name), "bytes_written": 0, "next_chunk": 0,
                 "digest": hashlib.sha256(),
             })
+            self._set_transfer_progress(self._snapshot_transfer(transfer), force=True)
             return {"kind": "file.ready", "transfer_id": transfer_id}
         if kind == "file.get.begin":
             if transfer:
@@ -755,6 +829,7 @@ class DesktopPairingServer:
                 "size_expected": current_size, "bytes_read": 0, "next_chunk": 0,
                 "digest": hashlib.sha256(), "offer": offered,
             })
+            self._set_transfer_progress(self._snapshot_transfer(transfer), force=True)
             return {
                 "kind": "file.get.ready", "transfer_id": transfer_id,
                 "filename": offered["filename"], "size_bytes": current_size,
@@ -772,6 +847,7 @@ class DesktopPairingServer:
             transfer["digest"].update(chunk)
             transfer["bytes_read"] += len(chunk)
             transfer["next_chunk"] += 1
+            self._set_transfer_progress(self._snapshot_transfer(transfer))
             return {
                 "kind": "file.get.data", "transfer_id": transfer["id"], "index": index,
                 "data": base64.b64encode(chunk).decode("ascii"),
@@ -779,7 +855,8 @@ class DesktopPairingServer:
         if kind == "file.get.finish":
             if not transfer or transfer.get("direction") != "outgoing" or message.get("transfer_id") != transfer.get("id"):
                 raise ValueError("No matching desktop file transfer is active.")
-            if transfer["bytes_read"] != transfer["size_expected"] or message.get("sha256") != transfer["digest"].hexdigest():
+            verified_sha256 = transfer["digest"].hexdigest()
+            if transfer["bytes_read"] != transfer["size_expected"] or message.get("sha256") != verified_sha256:
                 raise ValueError("The phone did not verify the full desktop file.")
             transfer["stream"].close()
             offer = transfer["offer"]
@@ -787,13 +864,18 @@ class DesktopPairingServer:
                 self.pending_desktop_files.pop(transfer["id"], None)
             sent = {key: offer[key] for key in ("transfer_id", "filename", "size_bytes", "category")}
             sent["device_name"] = device_name
-            transfer.clear()
+            sent["sha256"] = verified_sha256
+            sent["sent_at"] = time.time()
+            self._clear_transfer(transfer)
             for listener in tuple(self.file_sent_listeners):
                 try:
                     listener(sent)
                 except Exception:
                     pass
-            return {"kind": "file.get.saved", "filename": sent["filename"]}
+            return {
+                "kind": "file.get.saved", "filename": sent["filename"],
+                "sha256": verified_sha256,
+            }
         if kind == "file.get.cancel":
             if transfer.get("direction") == "outgoing":
                 self._discard_transfer(transfer)
@@ -810,7 +892,7 @@ class DesktopPairingServer:
             except (ValueError, binascii.Error) as error:
                 raise ValueError("Invalid file chunk encoding.") from error
             new_size = transfer["bytes_written"] + len(chunk)
-            if not chunk or len(chunk) > 64 * 1024 or new_size > MAX_TRANSFER_BYTES:
+            if not chunk or len(chunk) > DESKTOP_CHUNK_BYTES or new_size > MAX_TRANSFER_BYTES:
                 raise ValueError("Invalid file chunk size.")
             expected = transfer["size_expected"]
             if expected >= 0 and new_size > expected:
@@ -819,6 +901,7 @@ class DesktopPairingServer:
             transfer["digest"].update(chunk)
             transfer["bytes_written"] = new_size
             transfer["next_chunk"] += 1
+            self._set_transfer_progress(self._snapshot_transfer(transfer))
             return {"kind": "file.ack", "index": index}
         if kind == "file.finish":
             if not transfer or message.get("transfer_id") != transfer.get("id"):
@@ -827,7 +910,8 @@ class DesktopPairingServer:
             actual = transfer["bytes_written"]
             if expected >= 0 and actual != expected:
                 raise ValueError("The received file size does not match.")
-            if message.get("sha256") != transfer["digest"].hexdigest():
+            verified_sha256 = transfer["digest"].hexdigest()
+            if message.get("sha256") != verified_sha256:
                 raise ValueError("The received file failed its integrity check.")
             transfer["stream"].flush()
             os.fsync(transfer["stream"].fileno())
@@ -840,14 +924,20 @@ class DesktopPairingServer:
                     old_preview.unlink(missing_ok=True)
                 destination = directory / f"preview-{uuid.uuid4().hex}-{transfer['filename']}"
                 os.replace(transfer["temporary"], destination)
-                received = {"filename": transfer["filename"], "path": str(destination), "size_bytes": actual}
-                transfer.clear()
+                received = {
+                    "filename": transfer["filename"], "path": str(destination),
+                    "size_bytes": actual, "sha256": verified_sha256,
+                }
+                self._clear_transfer(transfer)
                 for listener in tuple(self.photo_preview_listeners):
                     try:
                         listener(received)
                     except Exception:
                         pass
-                return {"kind": "file.preview.saved", "filename": received["filename"]}
+                return {
+                    "kind": "file.preview.saved", "filename": received["filename"],
+                    "sha256": verified_sha256,
+                }
             destination = directory / transfer["filename"]
             stem, suffix = destination.stem, destination.suffix
             sequence = 1
@@ -860,9 +950,10 @@ class DesktopPairingServer:
                 "filename": destination.name, "path": str(destination),
                 "size_bytes": actual, "category": transfer["category"],
                 "mime_type": transfer["mime_type"], "received_at": time.time(),
+                "sha256": verified_sha256,
             }
             self.received_files.append(received)
-            transfer.clear()
+            self._clear_transfer(transfer)
             if self.on_file is not None:
                 self.on_file(received)
             for listener in tuple(self.file_listeners):
@@ -870,14 +961,17 @@ class DesktopPairingServer:
                     listener(received)
                 except Exception:
                     pass
-            return {"kind": "file.saved", "filename": destination.name}
+            return {
+                "kind": "file.saved", "filename": destination.name,
+                "sha256": verified_sha256,
+            }
         if kind == "file.cancel":
             self._discard_transfer(transfer)
             return {"kind": "file.cancelled"}
+
         raise ValueError("Unsupported live-session message.")
 
-    @staticmethod
-    def _discard_transfer(transfer: dict) -> None:
+    def _discard_transfer(self, transfer: dict) -> None:
         if not transfer:
             return
         stream = transfer.get("stream")
@@ -886,7 +980,7 @@ class DesktopPairingServer:
         temporary = transfer.get("temporary")
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        transfer.clear()
+        self._clear_transfer(transfer)
 
     def _finish_live_session(self, device_id: str) -> None:
         if self.connected_device_id != device_id:
@@ -939,6 +1033,7 @@ class DesktopPairingServer:
         if server is not None:
             server.shutdown()
             server.server_close()
+        self._tls_context = None
         if active_socket is not None:
             try:
                 active_socket.shutdown(socket.SHUT_RDWR)

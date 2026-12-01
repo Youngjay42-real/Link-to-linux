@@ -5,25 +5,32 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Intent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 
 class LinkSessionService : Service() {
     private var worker: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var phoneRingtone: Ringtone? = null
     private var phoneRinging = false
     private var mediaCommandAck = ""
     private var lastMediaCommandId = ""
     private var lastMediaCommandAction = ""
     private var lastMediaCommandTime = 0L
+    private var messageJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -39,6 +46,7 @@ class LinkSessionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
         ensureNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -47,12 +55,23 @@ class LinkSessionService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         acquireWakeLock()
+        acquireWifiLock()
+
+        // Start message listener for async messages from desktop
+        messageJob = Job()
+        val messageScope = CoroutineScope(Dispatchers.IO + messageJob!!)
+        session.startMessageListener()
+
         if (worker?.isAlive != true) {
             worker = Thread({ keepSessionAlive() }, "linktolinux-live-session").apply {
                 isDaemon = true
                 start()
             }
         }
+
+        // Start async message handler
+        messageScope.launch { handleIncomingMessages() }
+
         return START_STICKY
     }
 
@@ -125,6 +144,28 @@ class LinkSessionService : Service() {
         stopSelf()
     }
 
+    /**
+     * Handle incoming async messages from the desktop.
+     */
+    private suspend fun handleIncomingMessages() {
+        val session = ActiveLink.session ?: return
+        val channel = session.getIncomingMessages()
+
+        for (msg in channel) {
+            if (Thread.currentThread().isInterrupted) break
+            if (ActiveLink.session !== session) break
+
+            try {
+                val kind = msg.optString("kind", "")
+                Log.d("LinkSessionService", "Received async message: $kind")
+                Log.d("LinkSessionService", "Unhandled async message kind: $kind")
+            } catch (e: Exception) {
+                Log.e("LinkSessionService", "Error handling async message", e)
+            }
+        }
+        Log.d("LinkSessionService", "Incoming message handler stopped")
+    }
+
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(CHANNEL_ID, "Desktop connection", NotificationManager.IMPORTANCE_LOW)
@@ -184,14 +225,25 @@ class LinkSessionService : Service() {
             .apply { setReferenceCounted(false); acquire() }
     }
 
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        wifiLock = (getSystemService(WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "LinkToLinux:session")
+            .apply { setReferenceCounted(false); acquire() }
+    }
+
     override fun onDestroy() {
         worker?.interrupt()
         worker = null
+        messageJob?.cancel()
+        messageJob = null
         runCatching { phoneRingtone?.stop() }
         phoneRingtone = null
         phoneRinging = false
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
         super.onDestroy()
     }
 

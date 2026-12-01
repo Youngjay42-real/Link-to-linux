@@ -6,15 +6,35 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 
 private val DarkColorScheme = darkColorScheme(
-    primary = androidx.compose.ui.graphics.Color(0xFF64B5F6),
-    secondary = androidx.compose.ui.graphics.Color(0xFF90CAF9),
-    tertiary = androidx.compose.ui.graphics.Color(0xFF80CBC4)
+    primary = BrandBlueDark,
+    onPrimary = DarkBackground,
+    primaryContainer = DarkSurfaceVariant,
+    onPrimaryContainer = BrandBlueDark,
+    secondary = BrandBlueDark,
+    tertiary = BrandBlueDark,
+    background = DarkBackground,
+    surface = DarkSurface,
+    surfaceVariant = DarkSurfaceVariant,
+    onBackground = DarkOnSurface,
+    onSurface = DarkOnSurface,
+    onSurfaceVariant = DarkOnSurfaceVariant,
+    outline = DarkOutline,
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = androidx.compose.ui.graphics.Color(0xFF1976D2),
-    secondary = androidx.compose.ui.graphics.Color(0xFF42A5F5),
-    tertiary = androidx.compose.ui.graphics.Color(0xFF26A69A)
+    primary = BrandBlue,
+    onPrimary = LightSurface,
+    primaryContainer = BrandBlueContainer,
+    onPrimaryContainer = BrandBlueOnContainer,
+    secondary = BrandBlue,
+    tertiary = BrandBlue,
+    background = LightBackground,
+    surface = LightSurface,
+    surfaceVariant = LightSurfaceVariant,
+    onBackground = LightOnSurface,
+    onSurface = LightOnSurface,
+    onSurfaceVariant = LightOnSurfaceVariant,
+    outline = LightOutline,
 )
 
 @Composable
@@ -22,9 +42,9 @@ fun LinkToLinuxTheme(
     darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
     MaterialTheme(
-        colorScheme = colorScheme,
-        content = content
+        colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+        typography = LinkToLinuxTypography,
+        content = content,
     )
 }

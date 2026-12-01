@@ -35,7 +35,9 @@ class LinkToLinuxApplication:
         self.pending_pairing: PairingSession | None = None
         self.phone_status: dict = {}
         self.received_files: list[dict] = []
+        self.sent_files: list[dict] = []
         self.phone_photos: list[dict] = []
+
         self.pairing_server = DesktopPairingServer(
             self._record_paired_device,
             desktop_name=device_name,
@@ -51,6 +53,7 @@ class LinkToLinuxApplication:
         self.settings.paired_devices.update(self.pairing_server.trusted_devices)
         self.pairing_server.auto_load_phone_photos = self.settings.auto_load_phone_photos
         self.pairing_server.add_phone_photos_listener(self._update_phone_photos)
+        self.pairing_server.add_file_sent_listener(self._record_sent_file)
         if self.pairing_server.trusted_devices:
             self.pairing_server.start(trusted_only=True)
         self.dashboard = DesktopDashboard(self)
@@ -89,6 +92,9 @@ class LinkToLinuxApplication:
 
     def _record_received_file(self, received: dict) -> None:
         self.received_files.insert(0, dict(received))
+
+    def _record_sent_file(self, sent: dict) -> None:
+        self.sent_files.insert(0, dict(sent))
 
     def _update_phone_photos(self, photos: list[dict]) -> None:
         self.phone_photos = [dict(photo) for photo in photos]

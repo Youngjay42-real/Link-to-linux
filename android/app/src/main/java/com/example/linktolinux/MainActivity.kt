@@ -35,11 +35,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -51,16 +53,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -70,7 +67,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
@@ -84,11 +80,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
@@ -98,8 +91,12 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -143,6 +140,7 @@ private data class FileTransferProgress(
     val direction: String,
     val transferredBytes: Long,
     val totalBytes: Long,
+    val startedAtMillis: Long,
 )
 
 private fun hasNotificationListenerAccess(context: Context): Boolean = runCatching {
@@ -170,6 +168,7 @@ private fun parsePairingQr(raw: String?): JSONObject? {
 }
 
 class MainActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val preferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -223,6 +222,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
     var desktopStatus by remember { mutableStateOf(ActiveLink.desktopStatus) }
     val desktopFileOffers = remember { mutableStateListOf<DesktopFileOffer>().apply { addAll(ActiveLink.pendingOffers()) } }
     var transferMessage by remember { mutableStateOf("") }
+    var remoteStatusMessage by remember { mutableStateOf("") }
     var isPairing by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
@@ -246,6 +246,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
     var lastNotifiedUpdateVersion by remember {
         mutableStateOf(preferences.getString(PREF_LAST_NOTIFIED_VERSION, "").orEmpty())
     }
+
     val acknowledgeUpdate = {
         updateInfo?.let { info ->
             preferences.edit().putString(PREF_LAST_NOTIFIED_VERSION, info.version).apply()
@@ -280,8 +281,14 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         activity?.lifecycle?.addObserver(observer)
         onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
+    val primaryTabs = listOf("Home", "Devices", "Remote", "Files", "More")
+    val moreDestinations = listOf("Photos", "Notifications", "Clipboard", "Settings", "About")
     BackHandler(enabled = page != "Home" || fullRemoteMode) {
-        if (fullRemoteMode) fullRemoteMode = false else page = "Home"
+        when {
+            fullRemoteMode -> fullRemoteMode = false
+            page in moreDestinations -> page = "More"
+            else -> page = "Home"
+        }
     }
     LaunchedEffect(context) {
         while (isActive) {
@@ -316,7 +323,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                 }
             }
             result.onFailure {
-                if (liveSession === session) transferMessage = "Remote input failed: ${it.message}"
+                if (liveSession === session) remoteStatusMessage = "Remote input failed: ${it.message}"
             }
         }
     }
@@ -381,20 +388,21 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         val session = liveSession
         if (session == null) { transferMessage = "Connect to the desktop before sending."; return }
         val filename = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "Selected file"
-        transferProgressState.value = FileTransferProgress(filename, "Sending", 0L, -1L)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        transferProgressState.value = FileTransferProgress(filename, "Sending", 0L, -1L, startedAt)
         scope.launch {
             transferMessage = "Sending…"
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     session.sendFile(context.contentResolver, uri, category) { sent, total ->
-                        transferProgressState.value = FileTransferProgress(filename, "Sending", sent, total)
+                        transferProgressState.value = FileTransferProgress(filename, "Sending", sent, total, startedAt)
                     }
                 }
             }
             transferProgressState.value = null
-            transferMessage = result.fold({
-                postTransferNotification(context, "Desktop received ${it}", "The file was verified and saved on your Linux desktop.")
-                "Sent ${it}. Saved in the desktop Downloads folder."
+            transferMessage = result.fold({ receipt ->
+                postTransferNotification(context, "Desktop received ${receipt.filename}", "SHA-256 verification passed.")
+                "Sent ${receipt.filename}. SHA-256 ${receipt.sha256.take(12)}…"
             }, { "Transfer failed: ${it.message ?: "unknown error"}" })
         }
     }
@@ -410,23 +418,24 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
             if (session == null) {
                 transferMessage = "Desktop disconnected before the file could be received."
             } else {
-                transferProgressState.value = FileTransferProgress(offer.filename, "Receiving", 0L, offer.sizeBytes)
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                transferProgressState.value = FileTransferProgress(offer.filename, "Receiving", 0L, offer.sizeBytes, startedAt)
                 scope.launch {
                     transferMessage = "Receiving ${offer.filename}…"
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
                             session.receiveFile(context.contentResolver, uri, offer) { received, total ->
-                                transferProgressState.value = FileTransferProgress(offer.filename, "Receiving", received, total)
+                                transferProgressState.value = FileTransferProgress(offer.filename, "Receiving", received, total, startedAt)
                             }
                         }
                     }
                     transferProgressState.value = null
                     result.fold(
-                        onSuccess = {
+                        onSuccess = { receipt ->
                             desktopFileOffers.removeAll { it.transferId == offer.transferId }
                             ActiveLink.removeOffer(offer.transferId)
-                            postTransferNotification(context, "Received ${offer.filename}", "The desktop file was verified and saved on this phone.")
-                            transferMessage = "Received ${offer.filename}."
+                            postTransferNotification(context, "Received ${receipt.filename}", "SHA-256 verification passed.")
+                            transferMessage = "Received ${receipt.filename}. SHA-256 ${receipt.sha256.take(12)}…"
                         },
                         onFailure = { error -> transferMessage = "Receive failed: ${error.message ?: "unknown error"}" },
                     )
@@ -448,53 +457,24 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         }
     }
 
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
-    val destinations = listOf("Home", "Devices", "Remote", "Files", "Photos", "Notifications", "Clipboard", "Settings", "About")
-    val navigation = listOf("Home", "Devices", "Remote", "Files")
     val fullRemoteModeActive = page == "Remote" && fullRemoteMode
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = !fullRemoteModeActive,
-        drawerContent = {
-            ModalDrawerSheet {
-                Row(
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(color = Color(0xFF3584E4), shape = MaterialTheme.shapes.small) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_launcher_foreground),
-                            contentDescription = null,
-                            modifier = Modifier.size(38.dp).padding(3.dp),
-                        )
-                    }
-                    Text("LINK TO LINUX", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                }
-                destinations.forEach { destination ->
-                    NavigationDrawerItem(
-                        label = { Text(destination) },
-                        selected = page == destination,
-                        onClick = {
-                            page = destination
-                            scope.launch { drawerState.close() }
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        icon = { DestinationIcon(destination) },
-                    )
-                }
-            }
-        },
-    ) {
+    val bottomSelected = when {
+        page in primaryTabs -> page
+        page in moreDestinations -> "More"
+        else -> "Home"
+    }
     Scaffold(
         topBar = {
             if (!fullRemoteModeActive) {
                 TopAppBar(
-                    title = { Text(if (page == "Devices") "Devices & pairing" else page) },
-                    navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(Icons.Filled.Menu, contentDescription = "Open navigation")
-                        }
+                    title = {
+                        Text(
+                            when (page) {
+                                "Devices" -> "Devices"
+                                "Remote" -> "Remote"
+                                else -> page
+                            }
+                        )
                     },
                 )
             }
@@ -502,9 +482,9 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         bottomBar = {
             if (!fullRemoteModeActive) {
                 NavigationBar {
-                    navigation.forEach { destination ->
+                    primaryTabs.forEach { destination ->
                         NavigationBarItem(
-                            selected = page == destination,
+                            selected = bottomSelected == destination,
                             onClick = { page = destination },
                             icon = { DestinationIcon(destination) },
                             label = { Text(destination) },
@@ -514,18 +494,31 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
             }
         },
     ) { insets ->
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize().padding(insets),
+        ) {
+        val contentWidth = if (fullRemoteModeActive) maxWidth else minOf(maxWidth, 720.dp)
+        val horizontalPadding = when {
+            fullRemoteModeActive -> 8.dp
+            maxWidth < 360.dp -> 12.dp
+            maxWidth >= 840.dp -> 24.dp
+            else -> 16.dp
+        }
         Column(
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .width(contentWidth)
+                .align(Alignment.TopCenter)
+                .fillMaxHeight()
                 .then(if (fullRemoteModeActive) Modifier else Modifier.verticalScroll(rememberScrollState()))
-                .padding(insets)
-                .padding(if (fullRemoteModeActive) 8.dp else 18.dp),
-            verticalArrangement = Arrangement.spacedBy(if (fullRemoteModeActive) 8.dp else 14.dp),
+                .padding(horizontal = horizontalPadding, vertical = if (fullRemoteModeActive) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (fullRemoteModeActive) 8.dp else 12.dp),
         ) {
             when (page) {
                 "Home" -> HomePage(
                     desktopName = desktopName,
                     connected = connected,
                     transferMessage = transferMessage,
+                    transferProgress = fileTransferProgress,
                     desktopStatus = desktopStatus,
                     updateInfo = updateInfo,
                     onDismissUpdate = acknowledgeUpdate,
@@ -533,6 +526,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     onPair = { page = "Devices" },
                     onNavigate = { page = it }
                 )
+                "More" -> MorePage(onNavigate = { page = it })
                 "Devices" -> PairingPage(
                     host = host, onHostChange = { host = it },
                     port = port, onPortChange = { port = it },
@@ -673,12 +667,12 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     connected = connected,
                     available = desktopStatus?.remoteInputAvailable == true,
                     enabled = desktopStatus?.remoteInputEnabled == true,
-                    statusMessage = transferMessage,
+                    statusMessage = remoteStatusMessage,
                     fullScreen = fullRemoteModeActive,
                     onToggleFullScreen = { fullRemoteMode = !fullRemoteMode },
                     onInput = { action, dx, dy, button, text, key, repeat ->
                         if (liveSession == null) {
-                            transferMessage = "Connect to the paired desktop to use remote input."
+                            remoteStatusMessage = "Connect to the paired desktop to use remote input."
                         } else {
                             remoteInputQueue.trySend(RemoteInputCommand(action, dx, dy, button, text, key, repeat))
                         }
@@ -721,7 +715,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     )
                     if (!notificationAccessGranted) SectionCard(
                         "If Android says ‘App was denied access’",
-                        "Close that message. Open Link to Linux app info, tap ⋮ in the top corner, then choose Allow restricted settings. Return to Special app access → Notification access and enable Link to Linux. Android requires this extra step for some sideloaded apps; Link to Linux cannot approve it automatically."
+                        "Open app info → Allow restricted settings, then enable Notification access for Link to Linux."
                     )
                     OutlinedButton(onClick = {
                         runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
@@ -768,6 +762,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     desktopName = desktopName,
                     connected = connected,
                     transferMessage = transferMessage,
+                    transferProgress = fileTransferProgress,
                     desktopStatus = desktopStatus,
                     updateInfo = updateInfo,
                     onDismissUpdate = acknowledgeUpdate,
@@ -777,16 +772,17 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                 )
             }
         }
-    }
+        }
     }
 }
 
 @Composable
-private fun PageHeader(title: String, subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+private fun PageHeader(@Suppress("UNUSED_PARAMETER") title: String, subtitle: String) {
+    Text(
+        subtitle,
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -799,8 +795,8 @@ private fun ColumnScope.RemoteInputPage(
     onToggleFullScreen: () -> Unit,
     onInput: (String, Int, Int, Int, String, String, Int) -> Unit,
 ) {
-    var text by remember { mutableStateOf("") }
-    var editMessage by remember { mutableStateOf("") }
+    var draft by remember { mutableStateOf(TextFieldValue("")) }
+    var committed by remember { mutableStateOf("") }
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     val lastMoveAt = remember { longArrayOf(0L) }
     if (fullScreen) {
@@ -813,7 +809,7 @@ private fun ColumnScope.RemoteInputPage(
             TextButton(onClick = onToggleFullScreen) { Text("Exit full screen") }
         }
     } else {
-        PageHeader("Remote input", "Use this phone as a touchpad and keyboard for your Linux desktop.")
+        PageHeader("Remote", "Touchpad and keyboard for your Linux desktop.")
         OutlinedButton(onClick = onToggleFullScreen, modifier = Modifier.fillMaxWidth()) {
             Text("Enter full-screen remote mode")
         }
@@ -929,46 +925,67 @@ private fun ColumnScope.RemoteInputPage(
         OutlinedButton(onClick = { onInput("click", 0, 0, 1, "", "", 1) }, modifier = Modifier.weight(1f)) { Text("Left click") }
         OutlinedButton(onClick = { onInput("click", 0, 0, 3, "", "", 1) }, modifier = Modifier.weight(1f)) { Text("Right click") }
     }
+    val pushText = { updated: String ->
+        val limited = updated.take(1024)
+        val prefix = committed.commonPrefixWith(limited).length
+        val removed = committed.length - prefix
+        val added = limited.substring(prefix)
+        if (removed > 0) onInput("key", 0, 0, 1, "", "Backspace", removed)
+        if (added.isNotEmpty()) onInput("type", 0, 0, 1, added, "", 1)
+        committed = limited
+    }
+    val submitEnter = { source: String ->
+        val pending = source.substringBefore('\n').take(1024)
+        if (pending != committed) pushText(pending)
+        onInput("key", 0, 0, 1, "", "Enter", 1)
+        committed = ""
+        draft = TextFieldValue("")
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton(onClick = { onInput("key", 0, 0, 1, "", "Backspace", 1) }, modifier = Modifier.weight(1f)) { Text("⌫") }
-        OutlinedButton(onClick = { onInput("key", 0, 0, 1, "", "Enter", 1) }, modifier = Modifier.weight(1f)) { Text("Enter") }
+        OutlinedButton(onClick = {
+            val current = draft.text
+            if (current.isNotEmpty()) {
+                pushText(current.dropLast(1))
+                draft = TextFieldValue(committed)
+            } else {
+                onInput("key", 0, 0, 1, "", "Backspace", 1)
+            }
+        }, modifier = Modifier.weight(1f)) { Text("⌫") }
+        OutlinedButton(onClick = { submitEnter(draft.text) }, modifier = Modifier.weight(1f)) { Text("Enter") }
     }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Live keyboard", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             OutlinedTextField(
-                value = text,
-                onValueChange = { value ->
-                    val updated = value.take(1024)
-                    when {
-                        updated.startsWith(text) -> {
-                            val added = updated.substring(text.length)
-                            if (added.isNotEmpty()) onInput("type", 0, 0, 1, added, "", 1)
-                            text = updated
-                            editMessage = ""
-                        }
-                        text.startsWith(updated) -> {
-                            val removed = text.length - updated.length
-                            if (removed > 0) onInput("key", 0, 0, 1, "", "Backspace", removed)
-                            text = updated
-                            editMessage = ""
-                        }
-                        else -> {
-                            editMessage = "For live typing, edit at the end of the text."
-                        }
+                value = draft,
+                onValueChange = { next ->
+                    if (next.composition != null) {
+                        draft = next
+                        return@OutlinedTextField
                     }
+                    val updated = next.text.take(1024)
+                    if ('\n' in updated) {
+                        submitEnter(updated)
+                        return@OutlinedTextField
+                    }
+                    pushText(updated)
+                    draft = next.copy(text = committed)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("Text is sent as you type") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    autoCorrectEnabled = true,
+                    keyboardType = KeyboardType.Text,
+                    imeAction = ImeAction.Default,
+                ),
+                keyboardActions = KeyboardActions { submitEnter(draft.text) },
             )
-            if (editMessage.isNotBlank()) {
-                Text(editMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
         }
     }
     if (!fullScreen) {
-        Text("Pointer, scrolling, and keyboard input are sent over the encrypted paired connection. Disable remote input from the desktop at any time.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Disable remote input from the desktop anytime.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -979,6 +996,7 @@ private fun DestinationIcon(destination: String) {
         "Devices" -> Icon(painterResource(R.drawable.ic_nav_devices), contentDescription = destination)
         "Files" -> Icon(painterResource(R.drawable.ic_nav_folder), contentDescription = destination)
         "Remote" -> Icon(painterResource(R.drawable.ic_nav_remote), contentDescription = destination)
+        "More" -> Icon(Icons.Filled.Menu, contentDescription = destination)
         "Photos" -> Icon(painterResource(R.drawable.ic_nav_photos), contentDescription = destination)
         "Notifications" -> Icon(Icons.Filled.Notifications, contentDescription = destination)
         "Clipboard" -> Icon(painterResource(R.drawable.ic_nav_clipboard), contentDescription = destination)
@@ -998,32 +1016,61 @@ private fun HomePage(
     onDownloadUpdate: () -> Unit,
     onPair: () -> Unit,
     onNavigate: (String) -> Unit,
+    transferProgress: FileTransferProgress? = null,
 ) {
-    PageHeader("Link to Linux", "Your phone companion for Linux.")
+    PageHeader("Home", "Connection status and quick actions.")
     updateInfo?.let { info ->
         UpdateBanner(info, onDismissUpdate, onDownloadUpdate)
     }
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = if (connected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer)) {
-        Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(if (connected) "● CONNECTED" else if (desktopName.isNotBlank()) "PAIRED · OFFLINE" else "NOT PAIRED", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-            Text(if (desktopName.isBlank()) "No desktop paired" else desktopName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text(if (connected) "Secure connection active. Phone status is syncing." else if (desktopName.isNotBlank()) "Your desktop is saved. Open Devices to reconnect." else "Pair a desktop on your local network to get started.", style = MaterialTheme.typography.bodyLarge)
-            if (transferMessage.isNotBlank()) Text(transferMessage, style = MaterialTheme.typography.bodyMedium)
-            if (desktopName.isBlank()) Button(onClick = onPair) { Text("Pair a desktop") }
+    transferProgress?.let { TransferProgressCard(it) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (connected) "Connected" else if (desktopName.isNotBlank()) "Offline" else "Not paired",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                if (desktopName.isBlank()) "No desktop paired" else desktopName,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (connected) "Secure link active."
+                else if (desktopName.isNotBlank()) "Open Devices to reconnect."
+                else "Pair a desktop on your local network.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (transferMessage.isNotBlank()) {
+                Text(transferMessage, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (desktopName.isBlank()) {
+                Button(onClick = onPair) { Text("Pair a desktop") }
+            } else if (!connected) {
+                OutlinedButton(onClick = onPair) { Text("Reconnect") }
+            }
         }
     }
     DesktopStatusCard(desktopStatus, connected)
-    SectionCard("Phone status", if (connected) "This phone's battery, model, and storage are shared with the desktop while connected." else "Phone status appears on the desktop after a connection is active.")
-    if (desktopName.isNotBlank()) TextButton(onClick = onPair) { Text("Pair another desktop") }
-    Text("FEATURES", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-    listOf("Remote" to "Control your Linux desktop with this phone.", "Files" to "Choose files to send to your desktop.", "Photos" to "Browse phone photos or choose photos to send.", "Notifications" to "Forward selected phone notifications to Linux.", "Clipboard" to "Opt in to plain text sharing.").forEach { (title, detail) ->
+    Text("Features", style = MaterialTheme.typography.titleMedium)
+    listOf(
+        "Remote" to "Touchpad and keyboard for Linux",
+        "Files" to "Send and receive files",
+        "Photos" to "Share photos you choose",
+        "More" to "Notifications, clipboard, and settings",
+    ).forEach { (title, detail) ->
         Card(modifier = Modifier.fillMaxWidth().clickable { onNavigate(title) }) {
-            Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                DestinationIcon(title)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium)
                     Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
             }
         }
     }
@@ -1031,33 +1078,52 @@ private fun HomePage(
 
 @Composable
 private fun DesktopStatusCard(status: DesktopStatus?, connected: Boolean) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("LINUX DESKTOP", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                    Text(status?.deviceName ?: "Desktop status", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text("Linux desktop", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        status?.deviceName ?: "Desktop status",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
-                Text(if (connected) "LIVE" else "LAST KNOWN", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    if (connected) "Live" else "Last known",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
             if (status == null) {
-                Text("Desktop battery and storage details will appear after pairing.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    "Battery and storage appear after pairing.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             } else {
                 Text(status.model, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val battery = status.batteryPercent
-                Text(if (battery == null) "Battery · unavailable on this desktop" else "Battery · $battery%${if (status.charging) " · charging" else ""}", style = MaterialTheme.typography.bodyMedium)
-                if (battery != null) LinearProgressIndicator(progress = battery / 100f, modifier = Modifier.fillMaxWidth())
+                Text(
+                    if (battery == null) "Battery · unavailable"
+                    else "Battery · $battery%${if (status.charging) " · charging" else ""}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (battery != null) LinearProgressIndicator(progress = { battery / 100f }, modifier = Modifier.fillMaxWidth())
                 val total = status.storageTotalBytes
                 val free = status.storageFreeBytes
                 if (total > 0L && free >= 0L) {
-                    Text("Storage · ${formatFileSize(free)} free of ${formatFileSize(total)}", style = MaterialTheme.typography.bodyMedium)
-                    LinearProgressIndicator(progress = (free.toFloat() / total).coerceIn(0f, 1f), modifier = Modifier.fillMaxWidth())
+                    Text(
+                        "Storage · ${formatFileSize(free)} free of ${formatFileSize(total)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    LinearProgressIndicator(progress = { (free.toFloat() / total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                 }
-                Text(if (connected) "Updated just now" else "Showing the last status received", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
 }
+
 
 private fun formatFileSize(bytes: Long): String {
     if (bytes < 0L) return "Unknown size"
@@ -1081,18 +1147,23 @@ private fun PairingPage(
     desktopName: String, isPairing: Boolean, message: String, isError: Boolean,
     onForget: () -> Unit, onReconnect: () -> Unit, onScan: () -> Unit, onPair: () -> Unit,
 ) {
-    PageHeader("Pair a desktop", "Pair securely over your local network.")
-    if (desktopName.isNotBlank()) Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-        Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("PAIRED DESKTOP", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-            Text(desktopName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("This desktop is saved. The phone tries to reconnect when the app opens; tap Reconnect to try again later.")
+    PageHeader("Devices", "Pair securely over your local network.")
+    if (desktopName.isNotBlank()) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Paired desktop", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(desktopName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Text("Saved on this phone. Reconnect if the link drops.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Button(onClick = onReconnect, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) {
+                    Text(if (isPairing) "Connecting…" else "Reconnect")
+                }
+                OutlinedButton(onClick = onForget, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) {
+                    Text("Forget this desktop")
+                }
+            }
         }
     }
-    if (desktopName.isNotBlank()) OutlinedButton(onClick = onReconnect, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) {
-        Text(if (isPairing) "Connecting…" else "Reconnect to saved desktop")
-    }
-    SectionCard("Pair another desktop", "On the desktop, open Devices & pairing and choose Start pairing. The session lasts three minutes and accepts one phone.")
+    SectionCard("Pair a desktop", "On the desktop, open Devices and start pairing. The session lasts three minutes.")
     Button(onClick = onScan, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) { Text("Scan desktop QR code") }
     OutlinedTextField(host, onHostChange, modifier = Modifier.fillMaxWidth(), label = { Text("Desktop IP address") }, placeholder = { Text("192.168.1.20") }, singleLine = true, enabled = !isPairing)
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1112,9 +1183,6 @@ private fun PairingPage(
         Text(if (isPairing) "Pairing…" else "Pair securely")
     }
     if (message.isNotBlank()) Text(message, color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
-    if (desktopName.isNotBlank()) {
-        Button(onClick = onForget, modifier = Modifier.fillMaxWidth()) { Text("Forget this desktop on this phone") }
-    }
 }
 
 @Composable
@@ -1131,16 +1199,27 @@ private fun FilesPage(
     onReceiveOffer: (DesktopFileOffer) -> Unit = {},
 ) {
     PageHeader(if (photos) "Photos" else "Files", if (photos) "Choose photos to copy securely to your Linux desktop." else "Choose files to copy securely to your Linux desktop.")
+    transferProgress?.let { progress ->
+        TransferProgressCard(progress)
+    }
     if (photos) {
         SectionCard("Browse phone photos from desktop", if (phonePhotoAccess) "Photo access is enabled. The desktop can request a page of recent thumbnails when you choose Load photos." else "Allow access so the desktop Photos page can show recent thumbnails and request originals you choose to save." )
         OutlinedButton(onClick = onGrantPhonePhotoAccess, modifier = Modifier.fillMaxWidth(), enabled = !phonePhotoAccess) {
             Text(if (phonePhotoAccess) "Photo access enabled" else "Allow desktop photo browsing")
         }
     }
-    SectionCard(if (connected) "Connected to $desktopName" else "Desktop not connected", if (connected) "Only the items you select in Android's picker are shared." else "Pair and connect to a desktop before sending items.")
-    Button(onClick = onChoose, modifier = Modifier.fillMaxWidth(), enabled = connected) { Text(if (photos) "Choose photos" else "Choose files") }
+    SectionCard(
+        if (connected) "Connected to $desktopName" else "Desktop not connected",
+        if (connected) {
+            if (photos) "Only the items you select in Android's picker are shared."
+            else "Only the items you select are shared. Each file can be up to 2 GB."
+        } else "Pair and connect to a desktop before sending items.",
+    )
+    Button(onClick = onChoose, modifier = Modifier.fillMaxWidth(), enabled = connected) {
+        Text(if (photos) "Choose photos" else "Choose files")
+    }
     if (offers.isNotEmpty()) {
-        Text(if (photos) "FROM YOUR DESKTOP" else "READY TO RECEIVE", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        Text(if (photos) "From your desktop" else "Ready to receive", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         offers.forEach { offer ->
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1151,11 +1230,8 @@ private fun FilesPage(
             }
         }
     }
-    transferProgress?.let { progress ->
-        TransferProgressCard(progress)
-    }
     if (transferMessage.isNotBlank()) SectionCard("Transfer", transferMessage)
-    SectionCard("Privacy", "Items are sent over the pinned encrypted connection and saved in the desktop's configured download folder.")
+    SectionCard("Privacy", "Items are sent over the pinned encrypted connection and saved in the desktop's configured download folder. Completed transfers are checked with SHA-256.")
 }
 
 @Composable
@@ -1169,9 +1245,21 @@ private fun TransferProgressCard(progress: FileTransferProgress) {
             val total = progress.totalBytes
             if (total >= 0L) {
                 val fraction = if (total == 0L) 1f else (progress.transferredBytes.toFloat() / total).coerceIn(0f, 1f)
-                LinearProgressIndicator(progress = fraction, modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().height(8.dp))
+                val elapsedSeconds = ((android.os.SystemClock.elapsedRealtime() - progress.startedAtMillis) / 1000.0).coerceAtLeast(0.1)
+                val bytesPerSecond = progress.transferredBytes / elapsedSeconds
+                val remainingSeconds = if (bytesPerSecond > 0 && total > progress.transferredBytes) {
+                    ((total - progress.transferredBytes) / bytesPerSecond).toLong()
+                } else 0L
+                val status = buildString {
+                    append("${formatFileSize(progress.transferredBytes)} of ${formatFileSize(total)} · ${(fraction * 100).toInt()}%")
+                    if (progress.transferredBytes > 0L) {
+                        append(" · ${formatFileSize(bytesPerSecond.toLong())}/s")
+                        if (remainingSeconds > 0L) append(" · ${formatTransferTime(remainingSeconds)} left")
+                    }
+                }
                 Text(
-                    "${formatFileSize(progress.transferredBytes)} of ${formatFileSize(total)} · ${(fraction * 100).toInt()}%",
+                    status,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1187,10 +1275,10 @@ private fun TransferProgressCard(progress: FileTransferProgress) {
     }
 }
 
-@Composable
-private fun EmptyFeaturePage(title: String, description: String, emptyTitle: String) {
-    PageHeader(title, description)
-    SectionCard(emptyTitle, "This feature is not connected yet. No phone data has been read.")
+private fun formatTransferTime(seconds: Long): String = when {
+    seconds < 60 -> "${seconds}s"
+    seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
+    else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
 }
 
 @Composable
@@ -1248,17 +1336,30 @@ private fun SettingsPage(darkMode: Boolean, onDarkModeChanged: (Boolean) -> Unit
     SectionCard("Download location", downloadFolder)
     Button(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth()) { Text("Choose download folder") }
     SectionCard("Background connection", "Link to Linux uses an ongoing connection notification while paired. Allow unrestricted battery use when Android asks if you want the link to stay active while the screen is off. This can use extra battery.")
-    SectionCard("Privacy & security", "Trusted devices require explicit local pairing. Wi-Fi discovery, ADB, and production key storage are not connected yet.")
+    SectionCard("Privacy & security", "Trusted devices require explicit local pairing. Wi-Fi discovery and production key storage are not connected yet.")
 }
 
 @Composable
 private fun MorePage(onNavigate: (String) -> Unit) {
-    PageHeader("More", "Additional features and app information.")
-    listOf("Photos", "Notifications", "Clipboard", "Settings", "About").forEach { destination ->
+    PageHeader("More", "Photos, sharing options, and app settings.")
+    listOf(
+        "Photos" to "Share photos you choose",
+        "Notifications" to "Forward selected notifications",
+        "Clipboard" to "Share plain text when enabled",
+        "Settings" to "Appearance and downloads",
+        "About" to "Version and project links",
+    ).forEach { (destination, detail) ->
         Card(modifier = Modifier.fillMaxWidth().clickable { onNavigate(destination) }) {
-            Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(destination, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                DestinationIcon(destination)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(destination, style = MaterialTheme.typography.titleMedium)
+                    Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -1266,9 +1367,12 @@ private fun MorePage(onNavigate: (String) -> Unit) {
 
 @Composable
 private fun AboutPage(onOpenLink: (String) -> Unit) {
-    PageHeader("About Link to Linux", "A desktop companion for the Android features you choose to connect.")
-    SectionCard("Link to Linux · 1.1.1", "Pair your phone with a Linux desktop to share files and photos, control media, use touchpad-style remote input, receive device status, and opt in to notifications and clipboard sharing.")
-    SectionCard("Built by Young Jay", "An independent project from YoungTechsperts. YoungTechsperts builds practical software and digital projects.")
+    PageHeader("About", "Private phone companion for Linux.")
+    SectionCard(
+        "Link to Linux · ${BuildConfig.VERSION_NAME}",
+        "Pair over your local network. Share files and photos, control media, use remote input, and opt in to notifications and clipboard sharing.",
+    )
+    SectionCard("Built by Young Jay", "An independent project from YoungTechsperts.")
     Button(onClick = { onOpenLink("https://github.com/Youngjay42-real") }, modifier = Modifier.fillMaxWidth()) { Text("GitHub profile") }
     Button(onClick = { onOpenLink("https://youngai.site") }, modifier = Modifier.fillMaxWidth()) { Text("Visit youngai.site") }
 }
@@ -1369,7 +1473,7 @@ private fun requestBackgroundConnectionExemption(context: Context) {
     }
 }
 
-private fun hasPhonePhotoAccess(context: Context): Boolean {
+internal fun hasPhonePhotoAccess(context: Context): Boolean {
     if (context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == android.content.pm.PackageManager.PERMISSION_GRANTED) return true
     return Build.VERSION.SDK_INT >= 34 && context.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == android.content.pm.PackageManager.PERMISSION_GRANTED
 }
@@ -1458,275 +1562,6 @@ internal object ActiveLink {
     @Synchronized fun pendingOffers(): List<DesktopFileOffer> = offers.values.toList()
 }
 
-internal class LiveLinkSession(private val socket: SSLSocket) {
-    private val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-    private val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
-    var desktopName: String = "Linux desktop"
-    var reconnectToken: String = ""
-    var latestDesktopStatus: DesktopStatus? = null
-
-    @Synchronized fun exchange(message: JSONObject): JSONObject {
-        check(!socket.isClosed) { "Desktop connection is closed." }
-        writer.write(message.toString()); writer.write("\n"); writer.flush()
-        return JSONObject(reader.readLine() ?: throw java.io.IOException("Desktop closed the connection."))
-    }
-
-    @Synchronized fun sendRemoteInput(
-        action: String,
-        dx: Int,
-        dy: Int,
-        button: Int,
-        text: String,
-        key: String,
-        repeat: Int = 1,
-    ) {
-        val message = JSONObject().put("kind", "remote.input").put("action", action)
-        when (action) {
-            "move" -> message.put("dx", dx).put("dy", dy)
-            "click" -> message.put("button", button)
-            "scroll" -> message.put("dx", dx).put("dy", dy)
-            "type" -> message.put("text", text)
-            "key" -> message.put("key", key).put("repeat", repeat)
-            else -> throw IllegalArgumentException("Unsupported remote input action.")
-        }
-        val reply = exchange(message)
-        if (reply.optString("kind") != "remote.input.accept") {
-            throw java.io.IOException(reply.optString("message", "Desktop rejected remote input."))
-        }
-    }
-
-    @Synchronized fun sendStatus(context: Context, clipboardEnabled: Boolean, phoneRinging: Boolean, mediaCommandAck: String): JSONObject {
-        val reply = exchange(readPhoneStatus(context)
-            .put("clipboard_enabled", clipboardEnabled)
-            .put("phone_ringing", phoneRinging)
-            .put("media", PhoneMediaSessions.status(context))
-            .put("media_command_ack", mediaCommandAck))
-        if (reply.optString("kind") != "status.accept") throw java.io.IOException(reply.optString("message", "Status update rejected."))
-        reply.optJSONObject("desktop_status")?.let { latestDesktopStatus = DesktopStatus.fromJson(it) }
-        if (clipboardEnabled && reply.optBoolean("clipboard_enabled") && reply.has("clipboard_text")) {
-            val text = reply.optString("clipboard_text")
-            val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val current = runCatching { manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull()
-            if (text != current) manager.setPrimaryClip(ClipData.newPlainText("Link to Linux", text))
-        }
-        reply.optJSONObject("file_offer")?.let { offer -> ActiveLink.addOffer(DesktopFileOffer.fromJson(offer)) }
-        return reply
-    }
-
-    @Synchronized fun receiveFile(
-        resolver: ContentResolver,
-        uri: Uri,
-        offer: DesktopFileOffer,
-        onProgress: (Long, Long) -> Unit = { _, _ -> },
-    ): String {
-        require(offer.sizeBytes in 0..(256L * 1024 * 1024)) { "Files must be 256 MB or smaller." }
-        var started = false
-        try {
-            var reply = exchange(JSONObject().put("kind", "file.get.begin").put("transfer_id", offer.transferId))
-            if (reply.optString("kind") != "file.get.ready") throw java.io.IOException(reply.optString("message", "Desktop did not accept the transfer."))
-            started = true
-            val expectedSize = reply.optLong("size_bytes", -1)
-            if (expectedSize != offer.sizeBytes || expectedSize !in 0..(256L * 1024 * 1024)) throw java.io.IOException("Desktop file size changed.")
-            onProgress(0L, expectedSize)
-            val output = resolver.openOutputStream(uri, "w") ?: throw java.io.IOException("Could not open the selected save location.")
-            val digest = MessageDigest.getInstance("SHA-256")
-            var index = 0
-            var written = 0L
-            var lastProgressAt = android.os.SystemClock.uptimeMillis()
-            var lastProgressBytes = 0L
-            output.use { stream ->
-                while (written < expectedSize) {
-                    reply = exchange(JSONObject().put("kind", "file.get.chunk").put("transfer_id", offer.transferId).put("index", index))
-                    if (reply.optString("kind") != "file.get.data" || reply.optInt("index", -1) != index) throw java.io.IOException(reply.optString("message", "Desktop file transfer was interrupted."))
-                    val chunk = android.util.Base64.decode(reply.getString("data"), android.util.Base64.DEFAULT)
-                    if (chunk.isEmpty() || written + chunk.size > expectedSize) throw java.io.IOException("Desktop sent an invalid file chunk.")
-                    stream.write(chunk)
-                    digest.update(chunk)
-                    written += chunk.size
-                    index++
-                    val now = android.os.SystemClock.uptimeMillis()
-                    if (written - lastProgressBytes >= 128 * 1024 || now - lastProgressAt >= 100) {
-                        onProgress(written, expectedSize)
-                        lastProgressAt = now
-                        lastProgressBytes = written
-                    }
-                }
-                stream.flush()
-            }
-            onProgress(written, expectedSize)
-            reply = exchange(JSONObject().put("kind", "file.get.finish").put("transfer_id", offer.transferId)
-                .put("sha256", digest.digest().joinToString("") { "%02x".format(it) }))
-            started = false
-            if (reply.optString("kind") != "file.get.saved") throw java.io.IOException(reply.optString("message", "Desktop could not verify the received file."))
-            return reply.optString("filename", offer.filename)
-        } catch (error: Throwable) {
-            if (started) runCatching { exchange(JSONObject().put("kind", "file.get.cancel").put("transfer_id", offer.transferId)) }
-            runCatching { resolver.delete(uri, null, null) }
-            throw error
-        }
-    }
-
-    @Synchronized fun sendClipboard(text: String) {
-        require(text.toByteArray(Charsets.UTF_8).size <= 64 * 1024) { "Clipboard text is limited to 64 KB." }
-        val reply = exchange(JSONObject().put("kind", "clipboard.update").put("clipboard_enabled", true).put("text", text))
-        if (reply.optString("kind") != "clipboard.accept") throw java.io.IOException(reply.optString("message", "Desktop rejected the clipboard update."))
-    }
-
-    @Synchronized fun sendPhoneNotification(appName: String, title: String, body: String) {
-        val reply = exchange(JSONObject().put("kind", "notification.sync")
-            .put("app_name", appName.take(120)).put("title", title.take(256)).put("body", body.take(2048)))
-        if (reply.optString("kind") != "notification.accept") {
-            throw java.io.IOException(reply.optString("message", "Desktop rejected the phone notification."))
-        }
-    }
-
-    @Synchronized fun sendPhonePhotos(context: Context) {
-        if (!hasPhonePhotoAccess(context)) {
-            exchange(JSONObject().put("kind", "photos.unavailable")
-                .put("message", "Open Link to Linux on Android and allow photo access from the Photos page."))
-            return
-        }
-        val rows = org.json.JSONArray()
-        var encodedBytes = 0
-        val columns = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.DATE_ADDED)
-        val cursor = context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            columns,
-            null,
-            null,
-            "${MediaStore.Images.Media.DATE_ADDED} DESC",
-        ) ?: run {
-            exchange(JSONObject().put("kind", "photos.unavailable")
-                .put("message", "Android could not read the photo library. Check photo access in Link to Linux settings."))
-            return
-        }
-        cursor.use { images ->
-            val idColumn = images.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameColumn = images.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-            val dateColumn = images.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-            while (images.moveToNext() && rows.length() < 12) {
-                val id = images.getLong(idColumn)
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                runCatching {
-                    val bitmap = context.contentResolver.loadThumbnail(uri, Size(128, 128), null)
-                    val output = ByteArrayOutputStream()
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 48, output)
-                    val bytes = output.toByteArray()
-                    val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                    if (bytes.size <= 12 * 1024 && encodedBytes + encoded.length <= 72 * 1024) {
-                        encodedBytes += encoded.length
-                        rows.put(JSONObject().put("id", id.toString())
-                            .put("name", images.getString(nameColumn).take(240))
-                            .put("date_added", images.getLong(dateColumn))
-                            .put("thumbnail", encoded))
-                    }
-                    bitmap.recycle()
-                }
-            }
-        }
-        val reply = exchange(JSONObject().put("kind", "photos.page").put("photos", rows))
-        if (reply.optString("kind") != "photos.page.accept") {
-            throw java.io.IOException(reply.optString("message", "Desktop could not display phone photos."))
-        }
-    }
-
-    @Synchronized fun sendPhonePhoto(context: Context, mediaId: String, mode: String): String {
-        require(mediaId.all(Char::isDigit)) { "Invalid phone photo selection." }
-        require(mode == "save" || mode == "view") { "Invalid phone photo action." }
-        if (!hasPhonePhotoAccess(context)) throw SecurityException("Allow photo access in Link to Linux on Android first.")
-        val accepted = exchange(JSONObject().put("kind", "photos.download.accept").put("id", mediaId).put("mode", mode))
-        if (accepted.optString("kind") != "photos.download.accepted") {
-            throw java.io.IOException(accepted.optString("message", "Desktop photo request expired."))
-        }
-        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId.toLong())
-        return sendFile(context.contentResolver, uri, if (mode == "view") "preview" else "photo")
-    }
-
-    @Synchronized fun setClipboardEnabled(enabled: Boolean) {
-        val reply = exchange(JSONObject().put("kind", "clipboard.state").put("enabled", enabled))
-        if (reply.optString("kind") != "clipboard.state.accept") throw java.io.IOException(reply.optString("message", "Desktop did not update the clipboard setting."))
-    }
-
-    @Synchronized fun sendFile(
-        resolver: ContentResolver,
-        uri: Uri,
-        category: String,
-        onProgress: (Long, Long) -> Unit = { _, _ -> },
-    ): String {
-        val name = queryName(resolver, uri)
-        val size = querySize(resolver, uri)
-        require(size <= if (category == "preview") 32L * 1024 * 1024 else 256L * 1024 * 1024) {
-            if (category == "preview") "This image is too large to preview (32 MB limit). Save it to the desktop instead."
-            else "Files must be 256 MB or smaller."
-        }
-        val id = UUID.randomUUID().toString()
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        var started = false
-        try {
-            var reply = exchange(JSONObject().put("kind", "file.begin").put("transfer_id", id).put("filename", name)
-                .put("size_bytes", size).put("category", category).put("mime_type", mime))
-            if (reply.optString("kind") != "file.ready") throw java.io.IOException(reply.optString("message", "Desktop did not accept the transfer."))
-            started = true
-            onProgress(0L, size)
-            val digest = MessageDigest.getInstance("SHA-256")
-            var chunkIndex = 0
-            var total = 0L
-            var lastProgressAt = android.os.SystemClock.uptimeMillis()
-            var lastProgressBytes = 0L
-            resolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(48 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (count == 0) continue
-                    total += count
-                    require(total <= if (category == "preview") 32L * 1024 * 1024 else 256L * 1024 * 1024) {
-                        if (category == "preview") "This image is too large to preview (32 MB limit)."
-                        else "Files must be 256 MB or smaller."
-                    }
-                    digest.update(buffer, 0, count)
-                    val encoded = android.util.Base64.encodeToString(buffer.copyOf(count), android.util.Base64.NO_WRAP)
-                    reply = exchange(JSONObject().put("kind", "file.chunk").put("transfer_id", id).put("index", chunkIndex).put("data", encoded))
-                    if (reply.optString("kind") != "file.ack" || reply.optInt("index", -1) != chunkIndex) throw java.io.IOException(reply.optString("message", "Desktop did not acknowledge a file chunk."))
-                    chunkIndex++
-                    val now = android.os.SystemClock.uptimeMillis()
-                    if (total - lastProgressBytes >= 128 * 1024 || now - lastProgressAt >= 100) {
-                        onProgress(total, size)
-                        lastProgressAt = now
-                        lastProgressBytes = total
-                    }
-                }
-            } ?: throw java.io.IOException("Could not open the selected item.")
-            if (size >= 0 && size != total) throw java.io.IOException("Selected file changed during transfer.")
-            onProgress(total, if (size >= 0) size else total)
-            reply = exchange(JSONObject().put("kind", "file.finish").put("transfer_id", id)
-                .put("sha256", digest.digest().joinToString("") { "%02x".format(it) }))
-            started = false
-            val expectedReply = if (category == "preview") "file.preview.saved" else "file.saved"
-            if (reply.optString("kind") != expectedReply) throw java.io.IOException(reply.optString("message", "Desktop could not save the file."))
-            return reply.optString("filename", name)
-        } catch (error: Throwable) {
-            if (started) runCatching { exchange(JSONObject().put("kind", "file.cancel").put("transfer_id", id)) }
-            throw error
-        }
-    }
-
-    fun close() { runCatching { socket.close() } }
-
-    private fun queryName(resolver: ContentResolver, uri: Uri): String {
-        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "shared-file"
-        val cursor: Cursor? = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        cursor?.use { if (it.moveToFirst()) name = it.getString(0) ?: name }
-        return name.take(240).ifBlank { "shared-file" }
-    }
-
-    private fun querySize(resolver: ContentResolver, uri: Uri): Long {
-        val cursor = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-        cursor?.use { if (it.moveToFirst()) return it.getLong(0) }
-        return -1L
-    }
-}
-
 @Composable
 private fun UpdateBanner(
     info: UpdateInfo,
@@ -1734,19 +1569,16 @@ private fun UpdateBanner(
     onDownload: () -> Unit,
 ) {
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Update Available: Version ${info.version}",
+                        "Update available · ${info.version}",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     if (info.notes.isNotBlank()) {
                         Text(

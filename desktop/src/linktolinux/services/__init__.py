@@ -1,1 +1,1 @@
-"""Service layer for notifications, clipboard, and file transfer."""
+"""Service layer for notifications, clipboard, file transfer, and remote input."""

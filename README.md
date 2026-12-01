@@ -12,13 +12,13 @@ Link to Linux is an Android companion and GTK desktop app for sharing selected p
 
 - Pair devices on the same local network by scanning a QR code or entering the desktop details.
 - Reconnect to trusted devices and manage saved devices.
-- Send files between Android and Linux and browse authorized phone photos from the desktop.
+- Send files up to 2 GB between Android and Linux, with progress and a SHA-256 check, and browse authorized phone photos from the desktop.
 - View phone and desktop status, including battery and storage details.
 - Control supported Android media sessions from the desktop, including track details and playback controls.
 - Opt in to notification forwarding and text clipboard sharing.
 
 Some features require Android permissions and an active connection. Media controls require Android notification access and a media app that exposes an active playback session.
-Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. File transfers show progress on Android, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
+Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. File transfers on Android show progress, speed, and remaining time, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
 
 ## Downloads
 
