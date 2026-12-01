@@ -2,6 +2,30 @@
 
 For release downloads and the shortest setup instructions, see the project [README](../README.md).
 
+## Install a release
+
+Debian or Ubuntu:
+
+```bash
+sudo apt install ./linktolinux_1.1.3_all.deb
+```
+
+Fedora:
+
+```bash
+sudo dnf install ./linktolinux-1.1.3-1.noarch.rpm
+```
+
+Arch, Manjaro, EndeavourOS, and other distributions:
+
+```bash
+tar -xzf LinkToLinux-1.1.3-Linux.tar.gz
+cd LinkToLinux-1.1.3-Linux
+./install.sh
+```
+
+The installer uses `pacman` on Arch-based systems and `dnf` on Fedora when you run it from the portable archive. It installs GTK 4, libadwaita, PyGObject, Segno, and Python Packaging, then adds a menu launcher for the current user.
+
 ## Linux desktop development
 
 On Ubuntu or Debian, install the GTK4 and libadwaita bindings, then install the project in a virtual environment with system packages enabled:

@@ -14,6 +14,7 @@ VERSION="$VERSION" "$ROOT/packaging/build_portable_tarball.sh"
 
 tar -czf "$ROOT/dist/LinkToLinux-${VERSION}-source.tar.gz" \
     --exclude='./dist' \
+    --exclude='./backups' \
     --exclude='./.git' \
     --exclude='*/.git' \
     --exclude='./.venv' \
@@ -60,6 +61,8 @@ install -m 0644 "$ROOT/desktop/data/linktolinux.svg" "$RELEASE/assets/linktolinu
 rm -rf "$RELEASE/screenshots"
 mkdir -p "$RELEASE/screenshots"
 install -m 0644 "$ROOT/packaging/screenshots/desktop-home.png" "$RELEASE/screenshots/desktop-home.png"
+install -m 0644 "$ROOT/packaging/screenshots/desktop-devices.png" "$RELEASE/screenshots/desktop-devices.png"
+install -m 0644 "$ROOT/packaging/screenshots/desktop-screen.png" "$RELEASE/screenshots/desktop-screen.png"
 install -m 0644 "$ROOT/packaging/screenshots/android-home.png" "$RELEASE/screenshots/android-home.png"
 (
     cd "$ROOT/dist"

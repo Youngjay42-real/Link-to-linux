@@ -32,6 +32,7 @@ Terminal=false
 StartupNotify=true
 Categories=Network;Utility;
 EOF
+install -m 0755 "$ROOT/packaging/install.sh" "$APP/install.sh"
 mkdir -p "$ROOT/dist"
 tar -C "$WORK" -czf "$ROOT/dist/LinkToLinux-${VERSION}-Linux.tar.gz" "$(basename "$APP")"
 echo "Built $ROOT/dist/LinkToLinux-${VERSION}-Linux.tar.gz"

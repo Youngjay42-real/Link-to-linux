@@ -14,39 +14,51 @@ Link to Linux is an independent phone companion for Linux, inspired by the conve
 
 ![Link to Linux desktop home screen](./screenshots/desktop-home.png)
 
-### Android
+![Link to Linux devices page](./screenshots/desktop-devices.png)
 
-<p align="center">
-  <img src="./screenshots/android-home.png" alt="Link to Linux Android home screen" width="320">
-</p>
+![Link to Linux screen sharing, currently in beta](./screenshots/desktop-screen.png)
 
 ## Releases
 
-### 1.1.1 · Current release
+### 1.1.3 · Current release
 
-Adds touchpad-style remote control: one-finger pointer movement and click, two-finger horizontal/vertical scrolling, and two-finger tap for right-click. Full-screen remote mode expands the touchpad and hides app navigation. It also includes live file-transfer progress and corrected file-size labels. See the [1.1.1 changelog](./CHANGELOG.md).
+Fixes file sending while the phone stays connected, and makes the live keyboard accept autocorrect, autocomplete, and Enter. Screen sharing is included in beta as a JPEG preview. Debian, Fedora, and Arch-based installs are documented below. See the [1.1.3 changelog](./CHANGELOG.md).
 
 Visit [GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases) for downloads and release history. To get notified when an update is published, choose **Watch → Custom → Releases** on the repository page.
 
 | Download | Package |
 | --- | --- |
 | [Android APK](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-Android.apk) | Android |
-| [Debian/Ubuntu](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.1.1_all.deb) | `.deb` |
-| [Fedora](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.1.1-1.noarch.rpm) | `.rpm` |
-| [Portable Linux](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.1-Linux.tar.gz) | `.tar.gz` |
-| [Source archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.1-source.tar.gz) | `.tar.gz` |
+| [Debian/Ubuntu](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.1.3_all.deb) | `.deb` |
+| [Fedora](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.1.3-1.noarch.rpm) | `.rpm` |
+| [Arch and other Linux distributions](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.3-Linux.tar.gz) | `.tar.gz` |
+| [Source archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.3-source.tar.gz) | `.tar.gz` |
 
-Media controls require Android notification access, an active media session, and an active paired connection. Other features may require additional Android permissions.
+Media controls require Android notification access, an active media session, and an active paired connection. Other features may require additional Android permissions. Screen sharing is in beta.
 
 ## Install
 
-On Debian or Ubuntu, open the `.deb` in the system software installer. On Fedora, open the `.rpm` or run:
+Debian or Ubuntu:
 
 ```bash
-sudo dnf install ./linktolinux-1.1.1-1.noarch.rpm
+sudo apt install ./linktolinux_1.1.3_all.deb
 ```
 
-For other Linux distributions, extract the portable archive and run `usr/bin/linktolinux`. GTK 4, libadwaita, Python 3.11+, PyGObject, Segno, Python Packaging, and OpenSSL are required.
+Fedora:
+
+```bash
+sudo dnf install ./linktolinux-1.1.3-1.noarch.rpm
+```
+
+Arch, Manjaro, EndeavourOS, and other distributions:
+
+```bash
+tar -xzf LinkToLinux-1.1.3-Linux.tar.gz
+cd LinkToLinux-1.1.3-Linux
+./install.sh
+```
+
+`install.sh` installs the distribution's GTK, libadwaita, and Python packages, then adds Link to Linux to the applications menu for the current user.
 
 Install `LinkToLinux-Android.apk` on Android. Because the APK is distributed outside Google Play, Play Protect may warn about or block installation. Only install it if you trust that it came from this project's release page; if Android requires turning off app scanning, turn Play Protect back on immediately afterward. Notification access may separately require **Allow restricted settings** in the app info screen. See [Google Play Protect help](https://support.google.com/googleplay/answer/2812853).
 

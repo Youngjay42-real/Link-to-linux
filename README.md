@@ -20,30 +20,54 @@ Link to Linux is an Android companion and GTK desktop app for sharing selected p
 Some features require Android permissions and an active connection. Media controls require Android notification access and a media app that exposes an active playback session.
 Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. The keyboard uses the phone's autocorrect and autocomplete, and Enter sends the key and clears the field. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. Screen sharing is in beta: after you turn it on in the desktop Screen page, the phone can show its screen there once Android's capture prompt is accepted. The preview is not final video quality and is not recorded. File transfers on Android show progress, speed, and remaining time, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
 
+## Screenshots
+
+### Desktop
+
+![Link to Linux desktop home](screenshots/desktop-home.png)
+
+![Link to Linux devices page](screenshots/desktop-devices.png)
+
+![Link to Linux screen sharing, currently in beta](screenshots/desktop-screen.png)
+
 ## Downloads
 
-Download the current APK and Linux packages from [GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases/latest). The release page includes Debian/Ubuntu, Fedora, and portable Linux builds.
+Download the current APK and Linux packages from [GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases/latest).
+
+| Platform | Download |
+| --- | --- |
+| Android | [APK](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-Android.apk) |
+| Debian or Ubuntu | [`.deb`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.1.3_all.deb) |
+| Fedora | [`.rpm`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.1.3-1.noarch.rpm) |
+| Arch and other Linux distributions | [Portable archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.3-Linux.tar.gz) |
 
 To receive notifications for future releases, open the repository on GitHub and select **Watch → Custom → Releases**.
 
 Link to Linux also checks for published stable updates at startup and periodically while running. See [the update-check documentation](docs/update-checking.md) for platform-specific download behavior, testing, and release steps.
 
-| Platform | Download |
-| --- | --- |
-| Android | [APK](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-Android.apk) |
-| Debian or Ubuntu | [`.deb` package on GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases/latest) |
-| Fedora | [`.rpm` package on GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases/latest) |
-| Other Linux distributions | [Portable archive on GitHub Releases](https://github.com/Youngjay42-real/Link-to-linux/releases/latest) |
+## Install
 
-## Screenshots
+Debian or Ubuntu:
 
-### Desktop
+```bash
+sudo apt install ./linktolinux_1.1.3_all.deb
+```
 
-![Link to Linux desktop home page](screenshots/desktop-home.png)
+Fedora:
 
-### Android
+```bash
+sudo dnf install ./linktolinux-1.1.3-1.noarch.rpm
+```
 
-<p align="center"><img src="screenshots/android-home.png" width="320" alt="Link to Linux Android home page"></p>
+Arch, Manjaro, EndeavourOS, and other distributions extract the portable archive and run its installer. The script installs that distro's GTK packages, then adds Link to Linux to the applications menu:
+
+```bash
+tar -xzf LinkToLinux-1.1.3-Linux.tar.gz
+cd LinkToLinux-1.1.3-Linux
+./install.sh
+```
+
+Install `LinkToLinux-Android.apk` on the phone. The APK is signed outside Google Play, so Android may ask you to allow the install. Turn Play Protect back on afterward if you had to pause it.
 
 ## Setup for development
 
