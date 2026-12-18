@@ -88,16 +88,24 @@ h3 { margin: 18px 0 8px; font-size: 1.05rem; }
 
 section { margin: 0 0 40px; }
 
-table {
-  width: 100%;
-  border-collapse: collapse;
-  background: var(--panel);
+.downloads {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
 }
 
-th, td {
-  text-align: left;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
+.downloads article {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+}
+
+.downloads h3 { margin-top: 0; }
+
+.downloads p {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 ul { padding-left: 1.2rem; }
