@@ -20,6 +20,12 @@ tar -czf "$ROOT/dist/LinkToLinux-${VERSION}-source.tar.gz" \
     --exclude='./.venv' \
     --exclude='./.venv-*' \
     --exclude='./.claude' \
+    --exclude='./.cursor' \
+    --exclude='./.freebuff' \
+    --exclude='./CLAUDE.md' \
+    --exclude='./CHECKPOINT.md' \
+    --exclude='./IMPLEMENTATION_PLAN_v2.md' \
+    --exclude='./docs/smart-connect-roadmap.md' \
     --exclude='./.pytest_cache' \
     --exclude='*/.venv' \
     --exclude='*/.venv-*' \

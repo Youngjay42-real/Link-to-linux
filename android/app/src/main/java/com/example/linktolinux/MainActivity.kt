@@ -30,10 +30,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -55,6 +59,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -62,6 +67,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -75,17 +81,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Phone
@@ -102,6 +112,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.core.view.WindowCompat
+import com.example.linktolinux.ui.RedesignedLinkApp
 import com.example.linktolinux.ui.theme.LinkToLinuxTheme
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
@@ -136,7 +147,9 @@ private const val PREFS_NAME = "link_to_linux_pairing"
 private const val UPDATE_CHECK_INTERVAL_HOURS = 24
 private const val PREF_LAST_NOTIFIED_VERSION = "last_notified_update_version"
 
-private data class FileTransferProgress(
+internal data class PcFileEntry(val name: String, val dir: Boolean, val size: Long, val path: String = "")
+
+internal data class FileTransferProgress(
     val filename: String,
     val direction: String,
     val transferredBytes: Long,
@@ -172,6 +185,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent?.getStringExtra(EXTRA_PAGE)?.let {
+            NavigationRequest.request(it, intent?.getStringExtra(EXTRA_ACTION))
+        }
         val preferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         setContent {
             var darkMode by remember { mutableStateOf(preferences.getBoolean("dark_mode", false)) }
@@ -192,6 +208,19 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(EXTRA_PAGE)?.let {
+            NavigationRequest.request(it, intent.getStringExtra(EXTRA_ACTION))
+        }
+    }
+
+    companion object {
+        const val EXTRA_PAGE = "open_page"
+        const val EXTRA_ACTION = "page_action"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -211,17 +240,110 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
             preferences.edit().putString("device_id", it).apply()
         }
     }
-    var page by remember { mutableStateOf("Home") }
-    var fullRemoteMode by remember { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf("Home") }
+    var pendingAction by remember { mutableStateOf<String?>(null) }
+    val requestedPage by NavigationRequest.page.collectAsState()
+    val requestedAction by NavigationRequest.action.collectAsState()
+    LaunchedEffect(requestedPage, requestedAction) {
+        val target = requestedPage ?: return@LaunchedEffect
+        page = target
+        pendingAction = requestedAction
+        NavigationRequest.consume()
+    }
+    var fullRemoteMode by rememberSaveable { mutableStateOf(false) }
     var host by remember { mutableStateOf(preferences.getString("desktop_host", "") ?: "") }
     var port by remember { mutableStateOf(preferences.getString("desktop_port", "44888") ?: "44888") }
     var code by remember { mutableStateOf("") }
     var fingerprint by remember { mutableStateOf(preferences.getString("desktop_fingerprint", "") ?: "") }
     var desktopName by remember { mutableStateOf(preferences.getString("desktop_name", "") ?: "") }
+    var appStreamPackage by remember { mutableStateOf<String?>(null) }
+    // Streams one app into its own window on the desktop. It always starts from
+    // a notification, because Android needs a visible activity for the prompt.
+    val appStreamLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        val packageName = appStreamPackage
+        appStreamPackage = null
+        if (result.resultCode != Activity.RESULT_OK || data == null || packageName.isNullOrBlank()) {
+            ScreenShareStatus.message.value = "App streaming was cancelled."
+            return@rememberLauncherForActivityResult
+        }
+        val intent = Intent(context, ScreenShareService::class.java)
+            .putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
+            .putExtra(ScreenShareService.EXTRA_DATA, data)
+            .putExtra(ScreenShareService.EXTRA_HOST, host.trim())
+            .putExtra(ScreenShareService.EXTRA_FINGERPRINT, fingerprint)
+            .putExtra(ScreenShareService.EXTRA_AUDIO, false)
+            .putExtra(ScreenShareService.EXTRA_APP_PACKAGE, packageName)
+        context.startForegroundService(intent)
+    }
+    LaunchedEffect(pendingAction) {
+        val action = pendingAction ?: return@LaunchedEffect
+        if (!action.startsWith("stream_app:")) return@LaunchedEffect
+        pendingAction = null
+        val packageName = action.removePrefix("stream_app:").trim()
+        if (packageName.isBlank()) return@LaunchedEffect
+        page = "Display"
+        if (host.isBlank() || fingerprint.isBlank()) {
+            ScreenShareStatus.message.value = "Pair the desktop before streaming an app."
+            return@LaunchedEffect
+        }
+        appStreamPackage = packageName
+        launchInstalledApp(context, packageName)
+        appStreamLauncher.launch(screenCaptureIntent(context))
+    }
     var liveSession by remember { mutableStateOf(ActiveLink.session) }
     var connected by remember { mutableStateOf(ActiveLink.session != null) }
     var desktopStatus by remember { mutableStateOf(ActiveLink.desktopStatus) }
     val desktopFileOffers = remember { mutableStateListOf<DesktopFileOffer>().apply { addAll(ActiveLink.pendingOffers()) } }
+    var pcEntries by remember { mutableStateOf<List<PcFileEntry>>(emptyList()) }
+    var pcPath by remember { mutableStateOf("") }
+    var pcStatus by remember { mutableStateOf("") }
+
+    fun loadPcFolder(path: String) {
+        val session = liveSession
+        if (session == null) {
+            pcStatus = "Connect to your desktop before browsing its shared folder."
+            return
+        }
+        scope.launch {
+            pcStatus = "Loading…"
+            val result = withContext(Dispatchers.IO) { runCatching { session.listPcFiles(path) } }
+            result.onSuccess { reply ->
+                pcPath = reply.optString("path")
+                val message = reply.optString("message")
+                val array = reply.optJSONArray("entries")
+                val entries = ArrayList<PcFileEntry>()
+                if (array != null) {
+                    for (index in 0 until array.length()) {
+                        val item = array.optJSONObject(index) ?: continue
+                        entries.add(PcFileEntry(item.optString("name"), item.optBoolean("dir"), item.optLong("size", 0L), item.optString("path")))
+                    }
+                }
+                pcEntries = entries
+                pcStatus = if (message.isNotBlank()) message
+                else if (entries.isEmpty()) "This folder is empty."
+                else "${entries.size} items in ${reply.optString("folder_name")}"
+            }.onFailure { pcStatus = "Could not read the shared folder: ${it.message}" }
+        }
+    }
+
+    fun openPcEntry(entry: PcFileEntry) {
+        val target = if (entry.path.isNotBlank()) entry.path else if (pcPath.isBlank()) entry.name else "$pcPath/${entry.name}"
+        if (entry.dir) {
+            loadPcFolder(target)
+            return
+        }
+        val session = liveSession
+        if (session == null) {
+            pcStatus = "Connect to your desktop before requesting a file."
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { session.requestPcFile(target) } }
+            result.onSuccess { name -> pcStatus = "$name is ready under Ready to receive." }
+                .onFailure { pcStatus = "Could not request the file: ${it.message}" }
+        }
+    }
     var transferMessage by remember { mutableStateOf("") }
     var remoteStatusMessage by remember { mutableStateOf("") }
     var isPairing by remember { mutableStateOf(false) }
@@ -283,7 +405,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
     val primaryTabs = listOf("Home", "Devices", "Remote", "Files", "More")
-    val moreDestinations = listOf("Photos", "Screen", "Notifications", "Clipboard", "Settings", "About")
+    val moreDestinations = listOf("Display", "Photos", "Screen", "Desktop", "Notifications", "Clipboard", "Apps", "Settings", "About")
     BackHandler(enabled = page != "Home" || fullRemoteMode) {
         when {
             fullRemoteMode -> fullRemoteMode = false
@@ -372,7 +494,10 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     intent.getStringExtra(LinkSessionService.EXTRA_FILE_OFFER)?.let { raw ->
                         runCatching { DesktopFileOffer.fromJson(JSONObject(raw)) }.getOrNull()?.let { offer ->
                             ActiveLink.addOffer(offer)
-                            if (desktopFileOffers.none { it.transferId == offer.transferId }) desktopFileOffers.add(offer)
+                            if (desktopFileOffers.none { it.transferId == offer.transferId }) {
+                                desktopFileOffers.add(offer)
+                                transferMessage = "Save ${offer.filename} from your laptop. Open Files and tap Save to phone."
+                            }
                         }
                     }
                 }
@@ -458,6 +583,8 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         }
     }
 
+    var desktopFullscreen by rememberSaveable { mutableStateOf(false) }
+    if (false) {
     val fullRemoteModeActive = page == "Remote" && fullRemoteMode
     val bottomSelected = when {
         page in primaryTabs -> page
@@ -525,7 +652,23 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     onDismissUpdate = acknowledgeUpdate,
                     onDownloadUpdate = openUpdateDownload,
                     onPair = { page = "Devices" },
-                    onNavigate = { page = it }
+                    onNavigate = { page = it },
+                    lockEnabled = connected,
+                    onLockDesktop = {
+                        scope.launch {
+                            runCatching { liveSession?.lockDesktop() }
+                                .onFailure { transferMessage = "Lock failed: ${it.message ?: "unknown error"}" }
+                        }
+                    }
+                )
+                "Display" -> DisplayPage(
+                    connected = connected,
+                    desktopAllowsScreenShare = desktopStatus?.screenShareEnabled == true,
+                    host = host,
+                    fingerprint = fingerprint,
+                    autoShare = pendingAction == "share",
+                    onAutoHandled = { pendingAction = null },
+                    onNavigate = { page = it },
                 )
                 "More" -> MorePage(onNavigate = { page = it })
                 "Screen" -> ScreenSharePage(
@@ -533,6 +676,13 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     allowed = desktopStatus?.screenShareEnabled == true,
                     host = host,
                     fingerprint = fingerprint,
+                )
+                "Desktop" -> DesktopMirrorPage(
+                    connected = connected,
+                    host = host,
+                    fingerprint = fingerprint,
+                    autoStart = pendingAction == "view_desktop",
+                    onAutoHandled = { pendingAction = null },
                 )
                 "Devices" -> PairingPage(
                     host = host, onHostChange = { host = it },
@@ -669,6 +819,11 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     transferProgress = fileTransferProgress,
                     offers = desktopFileOffers.toList(),
                     onReceiveOffer = { offer -> selectedDesktopOffer = offer; desktopFilePicker.launch(offer.filename) },
+                    pcEntries = pcEntries,
+                    pcPath = pcPath,
+                    pcStatus = pcStatus,
+                    onLoadPcFolder = { path -> loadPcFolder(path) },
+                    onOpenPcEntry = { entry -> openPcEntry(entry) },
                 )
                 "Remote" -> RemoteInputPage(
                     connected = connected,
@@ -702,14 +857,10 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                 "Notifications" -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     ToggleFeaturePage(
                         title = "Notifications",
-                        description = "Forward notification app names, titles, and text to your paired Linux desktop.",
+                        description = "",
                         label = "Share phone notifications",
                         enabled = notificationSync,
-                        stateDescription = if (notificationAccessGranted) {
-                            "Android notification access is granted. Sync works while sharing is enabled and the paired connection is active; Link to Linux notifications are excluded."
-                        } else {
-                            "Android notification access is not granted yet. Turn on sharing here, then allow Link to Linux in Android's Notification access settings."
-                        },
+                        stateDescription = "",
                         onChanged = {
                             notificationSync = it
                             preferences.edit().putBoolean("notification_sync", it).apply()
@@ -720,13 +871,11 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                         actionLabel = "Open notification access settings",
                         onAction = { runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } },
                     )
-                    if (!notificationAccessGranted) SectionCard(
-                        "If Android says ‘App was denied access’",
-                        "Open app info → Allow restricted settings, then enable Notification access for Link to Linux."
-                    )
-                    OutlinedButton(onClick = {
-                        runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
-                    }, modifier = Modifier.fillMaxWidth(), enabled = !notificationAccessGranted) { Text("Open app info to allow restricted settings") }
+                    if (!notificationAccessGranted) {
+                        OutlinedButton(onClick = {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Open app info") }
+                    }
                 }
                 "Clipboard" -> ClipboardPage(
                     enabled = clipboardSync,
@@ -775,20 +924,246 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                     onDismissUpdate = acknowledgeUpdate,
                     onDownloadUpdate = openUpdateDownload,
                     onPair = { page = "Devices" },
-                    onNavigate = { page = it }
+                    onNavigate = { page = it },
+                    lockEnabled = connected,
+                    onLockDesktop = {
+                        scope.launch {
+                            runCatching { liveSession?.lockDesktop() }
+                                .onFailure { transferMessage = "Lock failed: ${it.message ?: "unknown error"}" }
+                        }
+                    }
                 )
             }
         }
         }
     }
-}
+    }
 
-@Composable
-private fun PageHeader(@Suppress("UNUSED_PARAMETER") title: String, subtitle: String) {
-    Text(
-        subtitle,
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    RedesignedLinkApp(
+        page = page,
+        onPageChange = { page = it },
+        moreDestinations = moreDestinations,
+        fullRemoteMode = fullRemoteMode,
+        desktopFullscreen = desktopFullscreen,
+        onDesktopFullscreenChange = { desktopFullscreen = it },
+        darkMode = darkMode,
+        onDarkModeChanged = onDarkModeChanged,
+        desktopName = desktopName,
+        connected = connected,
+        isPairing = isPairing,
+        message = message,
+        isError = isError,
+        host = host,
+        onHostChange = { host = it },
+        port = port,
+        onPortChange = { port = it },
+        code = code,
+        onCodeChange = { code = it },
+        fingerprint = fingerprint,
+        onFingerprintChange = { fingerprint = it },
+        onForget = {
+            liveSession?.close()
+            ActiveLink.session = null
+            ActiveLink.desktopStatus = null
+            ActiveLink.pendingOffers().forEach { ActiveLink.removeOffer(it.transferId) }
+            desktopStatus = null
+            desktopFileOffers.clear()
+            context.stopService(Intent(context, LinkSessionService::class.java))
+            liveSession = null
+            connected = false
+            preferences.edit().remove("desktop_host").remove("desktop_port")
+                .remove("desktop_fingerprint").remove("desktop_name")
+                .remove("desktop_reconnect_token").apply()
+            host = ""
+            port = "44888"
+            code = ""
+            fingerprint = ""
+            desktopName = ""
+            message = "Saved desktop details removed from this phone. Revoke this phone in the desktop app too."
+            isError = false
+        },
+        onReconnect = {
+            val savedToken = preferences.getString("desktop_reconnect_token", "").orEmpty()
+            scope.launch {
+                isPairing = true
+                message = "Reconnecting to saved desktop…"
+                val result = withContext(Dispatchers.IO) {
+                    requestPairing(host, port.toIntOrNull() ?: 44888, "", fingerprint, deviceId, context, savedToken)
+                }
+                isPairing = false
+                result.onSuccess { session ->
+                    liveSession = session
+                    ActiveLink.session = session
+                    connected = true
+                    desktopName = session.desktopName
+                    desktopStatus = session.latestDesktopStatus
+                    ActiveLink.desktopStatus = desktopStatus
+                    context.startForegroundService(Intent(context, LinkSessionService::class.java).setAction(LinkSessionService.ACTION_START))
+                    message = "Reconnected to ${session.desktopName}."
+                    isError = false
+                }.onFailure { error ->
+                    message = error.message ?: "Could not reconnect. Make sure the desktop app is open."
+                    isError = true
+                }
+            }
+        },
+        onScan = {
+            val activity = context as? Activity
+            if (activity == null) {
+                message = "Could not open the scanner. Enter the desktop details manually."
+                isError = true
+            } else {
+                val options = GmsBarcodeScannerOptions.Builder()
+                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+                GmsBarcodeScanning.getClient(activity, options).startScan()
+                    .addOnSuccessListener { barcode ->
+                        val payload = parsePairingQr(barcode.rawValue)
+                        if (payload == null) {
+                            message = "That QR code is not a Link to Linux pairing code."
+                            isError = true
+                        } else {
+                            host = payload.optString("host")
+                            port = payload.optInt("port", 44888).toString()
+                            code = payload.optString("code")
+                            fingerprint = payload.optString("fingerprint")
+                            message = "Desktop details scanned. Check the desktop, then tap Pair securely."
+                            isError = false
+                        }
+                    }
+                    .addOnFailureListener { error ->
+                        message = error.localizedMessage ?: "QR scanning failed. Enter the details manually."
+                        isError = true
+                    }
+            }
+        },
+        onPair = {
+            isPairing = true
+            message = "Connecting securely…"
+            isError = false
+            val pairingHost = host.trim()
+            val pairingPort = port.toIntOrNull() ?: 0
+            val pairingCode = code.trim()
+            val expectedFingerprint = fingerprint
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    requestPairing(pairingHost, pairingPort, pairingCode, expectedFingerprint, deviceId, context)
+                }
+                isPairing = false
+                result.fold(
+                    onSuccess = { session ->
+                        liveSession?.close()
+                        liveSession = session
+                        ActiveLink.session = session
+                        connected = true
+                        desktopStatus = session.latestDesktopStatus
+                        ActiveLink.desktopStatus = desktopStatus
+                        context.startForegroundService(Intent(context, LinkSessionService::class.java).setAction(LinkSessionService.ACTION_START))
+                        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            requestBackgroundConnectionExemption(context)
+                        }
+                        val pairedDesktop = session.desktopName
+                        desktopName = pairedDesktop
+                        message = "Connected to $pairedDesktop. Phone status sync is active."
+                        isError = false
+                        preferences.edit()
+                            .putString("desktop_host", pairingHost)
+                            .putString("desktop_port", pairingPort.toString())
+                            .putString("desktop_fingerprint", expectedFingerprint)
+                            .putString("desktop_name", pairedDesktop)
+                            .putString("desktop_reconnect_token", session.reconnectToken)
+                            .apply()
+                    },
+                    onFailure = { error ->
+                        message = pairingErrorMessage(error, pairingHost, pairingPort)
+                        isError = true
+                    },
+                )
+            }
+        },
+        transferMessage = transferMessage,
+        transferProgress = fileTransferProgress,
+        desktopStatus = desktopStatus,
+        updateInfo = updateInfo,
+        onDismissUpdate = acknowledgeUpdate,
+        onDownloadUpdate = openUpdateDownload,
+        onLockDesktop = {
+            scope.launch {
+                runCatching { liveSession?.lockDesktop() }
+                    .onFailure { transferMessage = "Lock failed: ${it.message ?: "unknown error"}" }
+            }
+        },
+        remoteStatusMessage = remoteStatusMessage,
+        onToggleFullRemote = { fullRemoteMode = !fullRemoteMode },
+        onRemoteInput = { action, dx, dy, button, text, key, repeat ->
+            if (liveSession == null) {
+                remoteStatusMessage = "Connect to the paired desktop to use remote input."
+            } else {
+                remoteInputQueue.trySend(RemoteInputCommand(action, dx, dy, button, text, key, repeat))
+            }
+        },
+        onChooseFile = { filePicker.launch(arrayOf("*/*")) },
+        onChoosePhoto = { photoPicker.launch(arrayOf("image/*")) },
+        phonePhotoAccess = phonePhotoAccess,
+        onGrantPhonePhotoAccess = {
+            val permissions = if (Build.VERSION.SDK_INT >= 34) {
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            } else arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            photoAccessLauncher.launch(permissions)
+        },
+        offers = desktopFileOffers.toList(),
+        onReceiveOffer = { offer -> selectedDesktopOffer = offer; desktopFilePicker.launch(offer.filename) },
+        pcEntries = pcEntries,
+        pcPath = pcPath,
+        pcStatus = pcStatus,
+        onLoadPcFolder = { path -> loadPcFolder(path) },
+        onOpenPcEntry = { entry -> openPcEntry(entry) },
+        notificationSync = notificationSync,
+        notificationAccessGranted = notificationAccessGranted,
+        onNotificationSyncChanged = {
+            notificationSync = it
+            preferences.edit().putBoolean("notification_sync", it).apply()
+            if (it && !hasNotificationListenerAccess(context)) {
+                runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            }
+        },
+        onOpenNotificationSettings = {
+            runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        },
+        onOpenAppInfo = {
+            runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+        },
+        clipboardSync = clipboardSync,
+        onClipboardEnabledChanged = {
+            clipboardSync = it
+            preferences.edit().putBoolean("clipboard_sync", it).apply()
+            val session = liveSession
+            if (session != null) scope.launch {
+                withContext(Dispatchers.IO) { runCatching { session.setClipboardEnabled(it) } }
+            }
+        },
+        onSendClipboard = {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val text = runCatching { clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull()
+            val session = liveSession
+            if (text.isNullOrEmpty()) {
+                transferMessage = "Copy some text first, then tap Send copied text."
+            } else if (session == null || !clipboardSync) {
+                transferMessage = "Connect to a desktop and enable clipboard sharing on both devices."
+            } else {
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) { runCatching { session.sendClipboard(text) } }
+                    transferMessage = result.fold({ "Copied text sent to the desktop." }, { "Clipboard send failed: ${it.message}" })
+                }
+            }
+        },
+        downloadFolder = downloadFolder,
+        onChooseFolder = { folderPicker.launch(null) },
+        onOpenBatterySettings = { requestBackgroundConnectionExemption(context) },
+        pendingAction = pendingAction,
+        onAutoHandled = { pendingAction = null },
+        onOpenLink = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
     )
 }
 
@@ -816,7 +1191,6 @@ private fun ColumnScope.RemoteInputPage(
             TextButton(onClick = onToggleFullScreen) { Text("Exit full screen") }
         }
     } else {
-        PageHeader("Remote", "Touchpad and keyboard for your Linux desktop.")
         OutlinedButton(onClick = onToggleFullScreen, modifier = Modifier.fillMaxWidth()) {
             Text("Enter full-screen remote mode")
         }
@@ -825,18 +1199,15 @@ private fun ColumnScope.RemoteInputPage(
         Text(statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (!connected) {
-        SectionCard("Desktop disconnected", "Reconnect to your paired desktop before sending pointer or keyboard input.")
+        SectionCard("Desktop disconnected", "Reconnect in Devices.")
         return
     }
     if (!available) {
-        SectionCard(
-            "Desktop input support unavailable",
-            "On Wayland, install ydotool and start its user service on the desktop with `systemctl --user start ydotool.service`. The service also needs access to /dev/uinput. On X11, install xdotool. Reopen the Remote page after fixing the desktop setup."
-        )
+        SectionCard("Remote input unavailable", "Set up ydotool (Wayland) or xdotool (X11) on the desktop.")
         return
     }
     if (!enabled) {
-        SectionCard("Remote input is off", "On the desktop, open Remote input and enable ‘Allow remote input from the paired phone’.")
+        SectionCard("Remote input is off", "Enable remote input on the desktop.")
         return
     }
     Card(
@@ -922,7 +1293,7 @@ private fun ColumnScope.RemoteInputPage(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                "1 finger: move · tap: click\n2 fingers: scroll · tap: right-click",
+                "Move · tap = click · 2 fingers = scroll",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
@@ -979,7 +1350,7 @@ private fun ColumnScope.RemoteInputPage(
                     draft = next.copy(text = committed)
                 },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Text is sent as you type") },
+                label = { Text("Type here") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.Sentences,
@@ -991,21 +1362,20 @@ private fun ColumnScope.RemoteInputPage(
             )
         }
     }
-    if (!fullScreen) {
-        Text("Disable remote input from the desktop anytime.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
 }
 
 @Composable
 private fun DestinationIcon(destination: String) {
     when (destination) {
         "Home" -> Icon(Icons.Filled.Home, contentDescription = destination)
+        "Display" -> Icon(painterResource(R.drawable.ic_nav_display), contentDescription = destination)
         "Devices" -> Icon(painterResource(R.drawable.ic_nav_devices), contentDescription = destination)
         "Files" -> Icon(painterResource(R.drawable.ic_nav_folder), contentDescription = destination)
         "Remote" -> Icon(painterResource(R.drawable.ic_nav_remote), contentDescription = destination)
         "More" -> Icon(Icons.Filled.Menu, contentDescription = destination)
         "Photos" -> Icon(painterResource(R.drawable.ic_nav_photos), contentDescription = destination)
-        "Screen" -> Icon(Icons.Filled.Phone, contentDescription = destination)
+        "Screen" -> Icon(painterResource(R.drawable.ic_nav_display), contentDescription = destination)
+        "Desktop" -> Icon(Icons.Filled.Info, contentDescription = destination)
         "Notifications" -> Icon(Icons.Filled.Notifications, contentDescription = destination)
         "Clipboard" -> Icon(painterResource(R.drawable.ic_nav_clipboard), contentDescription = destination)
         "Settings" -> Icon(Icons.Filled.Settings, contentDescription = destination)
@@ -1024,9 +1394,10 @@ private fun HomePage(
     onDownloadUpdate: () -> Unit,
     onPair: () -> Unit,
     onNavigate: (String) -> Unit,
+    onLockDesktop: () -> Unit = {},
+    lockEnabled: Boolean = false,
     transferProgress: FileTransferProgress? = null,
 ) {
-    PageHeader("Home", "Connection status and quick actions.")
     updateInfo?.let { info ->
         UpdateBanner(info, onDismissUpdate, onDownloadUpdate)
     }
@@ -1043,13 +1414,6 @@ private fun HomePage(
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.SemiBold,
             )
-            Text(
-                if (connected) "Secure link active."
-                else if (desktopName.isNotBlank()) "Open Devices to reconnect."
-                else "Pair a desktop on your local network.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             if (transferMessage.isNotBlank()) {
                 Text(transferMessage, style = MaterialTheme.typography.bodyMedium)
             }
@@ -1057,17 +1421,14 @@ private fun HomePage(
                 Button(onClick = onPair) { Text("Pair a desktop") }
             } else if (!connected) {
                 OutlinedButton(onClick = onPair) { Text("Reconnect") }
+            } else if (lockEnabled) {
+                OutlinedButton(onClick = onLockDesktop) { Text("Lock desktop") }
             }
         }
     }
     DesktopStatusCard(desktopStatus, connected)
     Text("Features", style = MaterialTheme.typography.titleMedium)
-    listOf(
-        "Remote" to "Touchpad and keyboard for Linux",
-        "Files" to "Send and receive files",
-        "Photos" to "Share photos you choose",
-        "More" to "Notifications, clipboard, and settings",
-    ).forEach { (title, detail) ->
+    listOf("Display", "Remote", "Files", "Photos", "More").forEach { title ->
         Card(modifier = Modifier.fillMaxWidth().clickable { onNavigate(title) }) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -1075,12 +1436,264 @@ private fun HomePage(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 DestinationIcon(title)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium)
-                    Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeatureCard(title: String, enabled: Boolean, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            DestinationIcon(title)
+            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun AppsPage(connected: Boolean) {
+    val context = LocalContext.current
+    var apps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) { InstalledApps.catalog(context) }
+        apps = loaded
+        loading = false
+    }
+    OutlinedTextField(
+        query,
+        { query = it },
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text("Search apps…") },
+        singleLine = true,
+    )
+    if (loading) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.height(18.dp), strokeWidth = 2.dp)
+            Text("Loading installed apps…", style = MaterialTheme.typography.bodyMedium)
+        }
+    } else {
+        val filtered = apps.filter {
+            query.isBlank() || it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true)
+        }
+        Text(
+            "${filtered.size} of ${apps.size} apps",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        filtered.take(60).forEach { app ->
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        runCatching {
+                            val intent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (intent != null) context.startActivity(intent)
+                        }
+                    },
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    AppIconImage(packageName = app.packageName, size = 40.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(app.label, style = MaterialTheme.typography.titleSmall)
+                        Text(app.packageName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DisplayPage(
+    connected: Boolean,
+    desktopAllowsScreenShare: Boolean,
+    host: String,
+    fingerprint: String,
+    autoShare: Boolean,
+    onAutoHandled: () -> Unit,
+    onNavigate: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val preferences = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    val active by ScreenShareStatus.active
+    val audioActive by ScreenShareStatus.audioActive
+    val statusMessage by ScreenShareStatus.message
+    var shareAudio by remember { mutableStateOf(preferences.getBoolean("share_app_audio", true)) }
+    var allowControl by remember { mutableStateOf(preferences.getBoolean("allow_desktop_control", false)) }
+    var controlReady by remember { mutableStateOf(PhoneControlService.ready(context)) }
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                controlReady = PhoneControlService.ready(context)
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
+    }
+    val shareScreen = rememberScreenShareAction(host, fingerprint, shareAudio)
+    LaunchedEffect(autoShare) {
+        if (!autoShare) return@LaunchedEffect
+        onAutoHandled()
+        if (connected && desktopAllowsScreenShare && !ScreenShareStatus.active.value) {
+            shareScreen()
+        }
+    }
+    val linkDisplayConfig = DisplayConfigStore.current
+    Text("Phone window on the desktop", style = MaterialTheme.typography.titleMedium)
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                if (active) "Sharing this screen" else "Not sharing",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (statusMessage.isNotBlank()) {
+                Text(statusMessage, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                "Desktop profile: ${linkDisplayConfig.profile} · ${linkDisplayConfig.width}x${linkDisplayConfig.height} @ ${linkDisplayConfig.fps} fps · ${linkDisplayConfig.bitrateMbps} Mbps H.264 · audio ${if (linkDisplayConfig.audio) "on" else "off"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Share app audio", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = shareAudio,
+                    onCheckedChange = {
+                        shareAudio = it
+                        preferences.edit().putBoolean("share_app_audio", it).apply()
+                    },
+                    enabled = !active,
+                )
+            }
+            Button(
+                onClick = shareScreen,
+                enabled = connected && desktopAllowsScreenShare && !active,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Share screen") }
+            if (active) {
+                Button(
+                    onClick = {
+                        context.startService(
+                            Intent(context, ScreenShareService::class.java).setAction(ScreenShareService.ACTION_STOP),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Stop sharing") }
+            }
+        }
+    }
+    Text("Desktop control", style = MaterialTheme.typography.titleMedium)
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Allow desktop control", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = allowControl,
+                    onCheckedChange = { enabled ->
+                        allowControl = enabled
+                        preferences.edit().putBoolean("allow_desktop_control", enabled).apply()
+                        if (enabled && !PhoneControlService.ready(context)) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                        }
+                    },
+                )
+            }
+            OutlinedButton(
+                onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Open accessibility settings") }
+        }
+    }
+    Text("Modes", style = MaterialTheme.typography.titleMedium)
+    FeatureCard("Remote", connected) { onNavigate("Remote") }
+    FeatureCard("Desktop", connected) { onNavigate("Desktop") }
+    FeatureCard("Second screen", connected) { onNavigate("Desktop") }
+}
+
+@Composable
+private fun rememberScreenShareAction(
+    host: String,
+    fingerprint: String,
+    shareAudio: Boolean,
+): () -> Unit {
+    val context = LocalContext.current
+    val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            ScreenShareStatus.message.value = "Screen sharing was cancelled."
+            return@rememberLauncherForActivityResult
+        }
+        val audioGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val intent = Intent(context, ScreenShareService::class.java)
+            .putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
+            .putExtra(ScreenShareService.EXTRA_DATA, data)
+            .putExtra(ScreenShareService.EXTRA_HOST, host.trim())
+            .putExtra(ScreenShareService.EXTRA_FINGERPRINT, fingerprint)
+            .putExtra(ScreenShareService.EXTRA_AUDIO, shareAudio && audioGranted)
+        context.startForegroundService(intent)
+    }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) ScreenShareStatus.message.value = "Audio access was denied, so only the screen is shared."
+        captureLauncher.launch(screenCaptureIntent(context))
+    }
+    return {
+        when {
+            host.isBlank() || fingerprint.isBlank() ->
+                ScreenShareStatus.message.value = "Pair the desktop before sharing your screen."
+            shareAudio && androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED ->
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            else -> captureLauncher.launch(screenCaptureIntent(context))
+        }
+    }
+}
+
+/**
+ * On Android 14 and newer, ask the system for the share-scope chooser so the
+ * user can pick one app and keep using the phone. Older versions mirror the
+ * whole display because that is the only capture Android offers.
+ */
+private fun screenCaptureIntent(context: Context): Intent {
+    val manager = context.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+    return if (Build.VERSION.SDK_INT >= 34) {
+        manager.createScreenCaptureIntent(
+            android.media.projection.MediaProjectionConfig.createConfigForUserChoice(),
+        )
+    } else {
+        manager.createScreenCaptureIntent()
     }
 }
 
@@ -1103,13 +1716,7 @@ private fun DesktopStatusCard(status: DesktopStatus?, connected: Boolean) {
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            if (status == null) {
-                Text(
-                    "Battery and storage appear after pairing.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            } else {
+            if (status != null) {
                 Text(status.model, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val battery = status.batteryPercent
                 Text(
@@ -1155,13 +1762,11 @@ private fun PairingPage(
     desktopName: String, isPairing: Boolean, message: String, isError: Boolean,
     onForget: () -> Unit, onReconnect: () -> Unit, onScan: () -> Unit, onPair: () -> Unit,
 ) {
-    PageHeader("Devices", "Pair securely over your local network.")
     if (desktopName.isNotBlank()) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Paired desktop", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 Text(desktopName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                Text("Saved on this phone. Reconnect if the link drops.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(onClick = onReconnect, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) {
                     Text(if (isPairing) "Connecting…" else "Reconnect")
                 }
@@ -1171,9 +1776,8 @@ private fun PairingPage(
             }
         }
     }
-    SectionCard("Pair a desktop", "On the desktop, open Devices and start pairing. The session lasts three minutes.")
     Button(onClick = onScan, modifier = Modifier.fillMaxWidth(), enabled = !isPairing) { Text("Scan desktop QR code") }
-    OutlinedTextField(host, onHostChange, modifier = Modifier.fillMaxWidth(), label = { Text("Desktop IP address") }, placeholder = { Text("192.168.1.20") }, singleLine = true, enabled = !isPairing)
+    OutlinedTextField(host, onHostChange, modifier = Modifier.fillMaxWidth(), label = { Text("Desktop IP address") }, placeholder = { Text("192.168.1.20 or USB address") }, singleLine = true, enabled = !isPairing)
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedTextField(port, { onPortChange(it.filter(Char::isDigit).take(5)) }, modifier = Modifier.weight(0.8f), label = { Text("Port") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, enabled = !isPairing)
         OutlinedTextField(code, { onCodeChange(it.filter(Char::isDigit).take(6)) }, modifier = Modifier.weight(1.2f), label = { Text("6 digit code") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), singleLine = true, enabled = !isPairing)
@@ -1183,7 +1787,6 @@ private fun PairingPage(
         { value -> onFingerprintChange(value.filter { it.isDigit() || it.lowercaseChar() in 'a'..'f' || it == ':' || it == ' ' || it == '-' }) },
         modifier = Modifier.fillMaxWidth(), label = { Text("Desktop certificate SHA-256") },
         placeholder = { Text("Scan the QR code or paste the fingerprint") },
-        supportingText = { Text("This verifies the desktop before the pairing code is sent.") },
         minLines = 2, enabled = !isPairing,
     )
     Button(onClick = onPair, modifier = Modifier.fillMaxWidth(), enabled = !isPairing && host.isNotBlank() && code.length == 6 && fingerprint.isNotBlank()) {
@@ -1205,26 +1808,64 @@ private fun FilesPage(
     onGrantPhonePhotoAccess: () -> Unit = {},
     offers: List<DesktopFileOffer> = emptyList(),
     onReceiveOffer: (DesktopFileOffer) -> Unit = {},
+    pcEntries: List<PcFileEntry> = emptyList(),
+    pcPath: String = "",
+    pcStatus: String = "",
+    onLoadPcFolder: (String) -> Unit = {},
+    onOpenPcEntry: (PcFileEntry) -> Unit = {},
 ) {
-    PageHeader(if (photos) "Photos" else "Files", if (photos) "Choose photos to copy securely to your Linux desktop." else "Choose files to copy securely to your Linux desktop.")
     transferProgress?.let { progress ->
         TransferProgressCard(progress)
     }
     if (photos) {
-        SectionCard("Browse phone photos from desktop", if (phonePhotoAccess) "Photo access is enabled. The desktop can request a page of recent thumbnails when you choose Load photos." else "Allow access so the desktop Photos page can show recent thumbnails and request originals you choose to save." )
         OutlinedButton(onClick = onGrantPhonePhotoAccess, modifier = Modifier.fillMaxWidth(), enabled = !phonePhotoAccess) {
             Text(if (phonePhotoAccess) "Photo access enabled" else "Allow desktop photo browsing")
         }
     }
-    SectionCard(
-        if (connected) "Connected to $desktopName" else "Desktop not connected",
-        if (connected) {
-            if (photos) "Only the items you select in Android's picker are shared."
-            else "Only the items you select are shared. Each file can be up to 2 GB."
-        } else "Pair and connect to a desktop before sending items.",
-    )
+    if (!connected) {
+        SectionCard("Desktop disconnected", "Connect in Devices.")
+    }
     Button(onClick = onChoose, modifier = Modifier.fillMaxWidth(), enabled = connected) {
         Text(if (photos) "Choose photos" else "Choose files")
+    }
+    if (!photos) {
+        Text("From PC", style = MaterialTheme.typography.titleMedium)
+        if (pcStatus.isNotBlank()) {
+            Text(pcStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        OutlinedButton(onClick = { onLoadPcFolder(pcPath) }, modifier = Modifier.fillMaxWidth(), enabled = connected) {
+            Text(if (pcEntries.isEmpty()) "Browse PC files" else "Refresh folder")
+        }
+        if (pcPath.isNotBlank()) {
+            OutlinedButton(
+                onClick = { onLoadPcFolder(pcPath.substringBeforeLast('/', "")) },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = connected,
+            ) { Text("Back to the parent folder") }
+        }
+        pcEntries.forEach { entry ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(entry.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                        if (!entry.dir) {
+                            Text(
+                                formatFileSize(entry.size),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Button(onClick = { onOpenPcEntry(entry) }, enabled = connected) {
+                        Text(if (entry.dir) "Open" else "Get")
+                    }
+                }
+            }
+        }
     }
     if (offers.isNotEmpty()) {
         Text(if (photos) "From your desktop" else "Ready to receive", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -1239,7 +1880,6 @@ private fun FilesPage(
         }
     }
     if (transferMessage.isNotBlank()) SectionCard("Transfer", transferMessage)
-    SectionCard("Privacy", "Items are sent over the pinned encrypted connection and saved in the desktop's configured download folder. Completed transfers are checked with SHA-256.")
 }
 
 @Composable
@@ -1300,83 +1940,73 @@ private fun ToggleFeaturePage(
     actionLabel: String? = null,
     onAction: () -> Unit = {},
 ) {
-    PageHeader(title, description)
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             Switch(checked = enabled, onCheckedChange = onChanged)
         }
     }
-    SectionCard("Privacy and permission", stateDescription)
     if (actionLabel != null) OutlinedButton(onClick = onAction, modifier = Modifier.fillMaxWidth()) { Text(actionLabel) }
 }
 
 @Composable
 private fun ClipboardPage(enabled: Boolean, connected: Boolean, transferMessage: String, onEnabledChanged: (Boolean) -> Unit, onSendClipboard: () -> Unit) {
-    PageHeader("Clipboard", "Share plain text between this phone and your Linux desktop.")
     Card(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("Enable clipboard sharing", style = MaterialTheme.typography.titleMedium)
-                Text("Android reads copied text only when you tap Send copied text.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            Text("Enable clipboard sharing", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             Switch(checked = enabled, onCheckedChange = onEnabledChanged)
         }
     }
     Button(onClick = onSendClipboard, modifier = Modifier.fillMaxWidth(), enabled = enabled && connected) { Text("Send copied text to desktop") }
-    SectionCard(if (connected) "Secure link connected" else "Desktop disconnected", "Enable clipboard sharing on the desktop too. Text copied on the desktop will be sent to the phone while the app connection is active.")
     if (transferMessage.isNotBlank()) SectionCard("Clipboard", transferMessage)
-    SectionCard("Privacy", "Clipboard text is limited to 64 KB and is not sent unless sharing is enabled on both devices.")
 }
 
 @Composable
 private fun SettingsPage(darkMode: Boolean, onDarkModeChanged: (Boolean) -> Unit, downloadFolder: String, onChooseFolder: () -> Unit) {
-    PageHeader("Settings", "Appearance, downloads, and privacy controls.")
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("Dark mode", style = MaterialTheme.typography.titleMedium)
-                Text("Use a dark appearance for Link to Linux.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            Text("Dark mode", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             Switch(checked = darkMode, onCheckedChange = onDarkModeChanged)
         }
     }
     SectionCard("Download location", downloadFolder)
     Button(onClick = onChooseFolder, modifier = Modifier.fillMaxWidth()) { Text("Choose download folder") }
-    SectionCard("Background connection", "Link to Linux uses an ongoing connection notification while paired. Allow unrestricted battery use when Android asks if you want the link to stay active while the screen is off. This can use extra battery.")
-    SectionCard("Privacy & security", "Trusted devices require explicit local pairing. Wi-Fi discovery and production key storage are not connected yet.")
 }
 
 @Composable
 private fun ScreenSharePage(connected: Boolean, allowed: Boolean, host: String, fingerprint: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val preferences = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     val message by ScreenShareStatus.message
     val active by ScreenShareStatus.active
-    val projectionManager = context.getSystemService(android.media.projection.MediaProjectionManager::class.java)
-    val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val data = result.data
-        if (result.resultCode != Activity.RESULT_OK || data == null) {
-            ScreenShareStatus.message.value = "Screen sharing was cancelled."
-            return@rememberLauncherForActivityResult
-        }
-        val intent = Intent(context, ScreenShareService::class.java)
-            .putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
-            .putExtra(ScreenShareService.EXTRA_DATA, data)
-            .putExtra(ScreenShareService.EXTRA_HOST, host.trim())
-            .putExtra(ScreenShareService.EXTRA_FINGERPRINT, fingerprint)
-        context.startForegroundService(intent)
-    }
-    PageHeader("Screen", "Show this phone on the paired Linux desktop.")
+    val audioActive by ScreenShareStatus.audioActive
+    var shareAudio by remember { mutableStateOf(preferences.getBoolean("share_app_audio", true)) }
+    val shareScreen = rememberScreenShareAction(host, fingerprint, shareAudio)
     SectionCard(
         if (active) "Sharing" else "Not sharing",
         when {
-            !connected -> "Connect to the desktop first."
-            !allowed -> "Turn on screen sharing in the desktop app, then start it here. Android will ask before anything is captured."
+            !connected -> "Connect in Devices."
+            !allowed -> "Enable screen sharing on the desktop."
             else -> message
         },
     )
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Share app audio", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        Switch(
+            checked = shareAudio,
+            onCheckedChange = {
+                shareAudio = it
+                preferences.edit().putBoolean("share_app_audio", it).apply()
+            },
+            enabled = !active,
+        )
+    }
     Button(
-        onClick = { captureLauncher.launch(projectionManager.createScreenCaptureIntent()) },
+        onClick = shareScreen,
         enabled = connected && allowed && !active && host.isNotBlank() && fingerprint.isNotBlank(),
         modifier = Modifier.fillMaxWidth(),
     ) { Text("Share screen") }
@@ -1389,16 +2019,313 @@ private fun ScreenSharePage(connected: Boolean, allowed: Boolean, host: String, 
 }
 
 @Composable
+private fun DesktopMirrorPage(
+    connected: Boolean,
+    host: String,
+    fingerprint: String,
+    autoStart: Boolean,
+    onAutoHandled: () -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as? ComponentActivity
+    val view = androidx.compose.ui.platform.LocalView.current
+    val scope = rememberCoroutineScope()
+    var frame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Not viewing.") }
+    var socket by remember { mutableStateOf<javax.net.ssl.SSLSocket?>(null) }
+    var fullscreen by remember { mutableStateOf(false) }
+    var fillMode by remember { mutableStateOf(false) }
+    var zoom by remember { mutableStateOf(1f) }
+    var panX by remember { mutableStateOf(0f) }
+    var panY by remember { mutableStateOf(0f) }
+    var brightness by remember { mutableStateOf(-1f) }
+    var localFps by remember { mutableStateOf(0.0) }
+    var localMbps by remember { mutableStateOf(0.0) }
+    var frameWidth by remember { mutableStateOf(0) }
+    var frameHeight by remember { mutableStateOf(0) }
+    var remoteStats by remember { mutableStateOf("") }
+    var selectedMonitor by remember { mutableStateOf("Current display") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            running = false
+            runCatching { socket?.close() }
+        }
+    }
+
+    DisposableEffect(fullscreen) {
+        val window = activity?.window
+        if (window != null) {
+            val controller = androidx.core.view.WindowCompat.getInsetsController(window, view)
+            if (fullscreen) {
+                controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                controller.systemBarsBehavior =
+                    androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            if (fullscreen) {
+                activity?.window?.let { window ->
+                    androidx.core.view.WindowCompat.getInsetsController(window, view)
+                        .show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+    }
+
+    DisposableEffect(running) {
+        val window = activity?.window
+        if (running) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    fun stopViewing() {
+        running = false
+        runCatching { socket?.close() }
+        socket = null
+        status = "Stopped viewing."
+        localFps = 0.0
+        localMbps = 0.0
+    }
+
+    val startViewing: () -> Unit = {
+        if (!running) {
+            running = true
+            status = "Connecting…"
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                var current: javax.net.ssl.SSLSocket? = null
+                try {
+                    val session = ActiveLink.session ?: throw IllegalStateException("Connect to the desktop first.")
+                    val metrics = context.resources.displayMetrics
+                    val config = DisplayConfigStore.current
+                    val usbHost = UsbLinkStore.host
+                    val reply = session.exchange(
+                        org.json.JSONObject()
+                            .put("kind", "mirror.start")
+                            .put("direction", "desktop_to_phone")
+                            .put("codec", "jpeg")
+                            .put("width", metrics.widthPixels.coerceAtMost(1280))
+                            .put("height", metrics.heightPixels.coerceAtMost(1280))
+                    )
+                    if (reply.optString("kind") != "mirror.accept") throw IllegalStateException(reply.optString("message", "Desktop declined."))
+                    val port = reply.optInt("port")
+                    val token = reply.optString("token")
+                    if (port !in 1..65535 || token.isBlank()) throw IllegalStateException("No screen connection.")
+                    val active = openDisplaySocket(host.trim(), port, fingerprint)
+                    current = active
+                    socket = active
+                    val output = active.outputStream
+                    output.write((org.json.JSONObject().put("kind", "mirror.hello").put("token", token).toString() + "\n").toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+                    output.flush()
+                    val input = active.inputStream
+                    val header = ByteArray(10)
+                    var statStart = System.nanoTime()
+                    var statFrames = 0
+                    var statBytes = 0L
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val link = if (usbHost.isNotBlank()) "USB link" else "network link"
+                        status = "Connected · ${reply.optString("mode", "screen")} · ${config.profile} · $link"
+                    }
+                    while (running) {
+                        readFully(input, header)
+                        if (header[0] != 'L'.code.toByte() || header[1] != '2'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) throw IllegalStateException("Bad frame header.")
+                        val frameType = header[5].toInt() and 0xFF
+                        val size = ((header[6].toInt() and 0xFF) shl 24) or ((header[7].toInt() and 0xFF) shl 16) or ((header[8].toInt() and 0xFF) shl 8) or (header[9].toInt() and 0xFF)
+                        if (size < 0 || size > 8 * 1024 * 1024) throw IllegalStateException("Frame is too large.")
+                        val payload = ByteArray(size)
+                        readFully(input, payload)
+                        if (frameType == MirrorFrame.EVENT) {
+                            val event = runCatching { org.json.JSONObject(String(payload, Charsets.UTF_8)) }.getOrNull() ?: continue
+                            if (event.optString("kind") == "stream.stats") {
+                                val text = "Desktop reports ${event.optDouble("fps", 0.0)} fps · ${event.optDouble("mbps", 0.0)} Mbps · ${event.optInt("width")}x${event.optInt("height")} · ${event.optString("profile", config.profile)}"
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { remoteStats = text }
+                            } else if (event.optString("kind") == "control.error") {
+                                val message = event.optString("message", "Input was not accepted.")
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { status = message }
+                            }
+                            continue
+                        }
+                        if (frameType != MirrorFrame.VIDEO) continue
+                        val bmp = android.graphics.BitmapFactory.decodeByteArray(payload, 0, payload.size)
+                        if (bmp != null) {
+                            statFrames += 1
+                            statBytes += payload.size
+                            val elapsed = (System.nanoTime() - statStart) / 1_000_000_000.0
+                            val measuredFps = if (elapsed > 0.2) statFrames / elapsed else 0.0
+                            val measuredMbps = if (elapsed > 0.2) (statBytes * 8 / 1_000_000.0) / elapsed else 0.0
+                            if (elapsed > 0.5) {
+                                statStart = System.nanoTime()
+                                statFrames = 0
+                                statBytes = 0
+                            }
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                frame = bmp
+                                frameWidth = bmp.width
+                                frameHeight = bmp.height
+                                if (elapsed > 0.2) {
+                                    localFps = measuredFps
+                                    localMbps = measuredMbps
+                                }
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        if (running) status = "Failed: ${error.message ?: "unknown"}"
+                    }
+                } finally {
+                    runCatching { current?.close() }
+                    if (socket === current) socket = null
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { running = false }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(autoStart) {
+        if (autoStart) {
+            onAutoHandled()
+            if (connected) startViewing()
+        }
+    }
+
+    val streamAspect = if (frameWidth > 0 && frameHeight > 0) {
+        frameWidth.toFloat() / frameHeight.toFloat()
+    } else {
+        16f / 9f
+    }
+    val viewAspect = streamAspect.coerceIn(0.42f, 2.4f)
+    val portraitStream = frameWidth > 0 && frameWidth < frameHeight
+
+    SectionCard(if (running) "Viewing desktop" else "Not viewing", status)
+    if (frame != null) {
+        Text(
+            if (portraitStream) "Portrait · auto rotate" else "Landscape · auto rotate",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (fullscreen) Modifier.height(640.dp)
+                    else Modifier.aspectRatio(viewAspect)
+                )
+                .background(androidx.compose.ui.graphics.Color.Black)
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, gestureZoom, _ ->
+                        zoom = (zoom * gestureZoom).coerceIn(1f, 4f)
+                        panX = (panX + pan.x).coerceIn(-1600f, 1600f)
+                        panY = (panY + pan.y).coerceIn(-1600f, 1600f)
+                    }
+                },
+        ) {
+            androidx.compose.foundation.Image(
+                bitmap = frame!!.asImageBitmap(),
+                contentDescription = "Desktop screen",
+                modifier = Modifier.fillMaxSize().graphicsLayer(
+                    scaleX = zoom,
+                    scaleY = zoom,
+                    translationX = panX,
+                    translationY = panY,
+                ),
+                contentScale = if (fillMode) androidx.compose.ui.layout.ContentScale.Crop else androidx.compose.ui.layout.ContentScale.Fit,
+            )
+        }
+        Text(
+            "Measured: ${"%.1f".format(localFps)} fps · ${"%.2f".format(localMbps)} Mbps · ${frameWidth}x${frameHeight} · JPEG stream",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (remoteStats.isNotBlank()) {
+            Text(remoteStats, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = startViewing,
+            enabled = connected && !running && host.isNotBlank() && fingerprint.isNotBlank(),
+            modifier = Modifier.weight(1f),
+        ) { Text(if (running) "Viewing" else "View desktop") }
+        if (running) {
+            OutlinedButton(onClick = { stopViewing() }, modifier = Modifier.weight(1f)) { Text("Stop") }
+        }
+    }
+    if (frame != null) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { fullscreen = !fullscreen }, modifier = Modifier.weight(1f)) {
+                Text(if (fullscreen) "Exit fullscreen" else "Fullscreen")
+            }
+            OutlinedButton(onClick = { fillMode = !fillMode }, modifier = Modifier.weight(1f)) {
+                Text(if (fillMode) "Fit to screen" else "Fill screen")
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { zoom = (zoom - 0.25f).coerceAtLeast(1f); if (zoom == 1f) { panX = 0f; panY = 0f } }, modifier = Modifier.weight(1f)) { Text("Zoom −") }
+            OutlinedButton(onClick = { zoom = 1f; panX = 0f; panY = 0f }, modifier = Modifier.weight(1f)) { Text("Reset view") }
+            OutlinedButton(onClick = { zoom = (zoom + 0.25f).coerceAtMost(4f) }, modifier = Modifier.weight(1f)) { Text("Zoom +") }
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Brightness", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        TextButton(onClick = {
+            brightness = -1f
+            activity?.window?.let { window ->
+                window.attributes = window.attributes.apply { screenBrightness = -1f }
+            }
+        }) { Text("System") }
+    }
+    Slider(
+        value = if (brightness < 0f) 0.5f else brightness,
+        onValueChange = { value ->
+            brightness = value.coerceIn(0.05f, 1f)
+            activity?.window?.let { window ->
+                window.attributes = window.attributes.apply { screenBrightness = brightness }
+            }
+        },
+        valueRange = 0.05f..1f,
+    )
+}
+
+private fun readFully(input: java.io.InputStream, buffer: ByteArray) {
+    var offset = 0
+    while (offset < buffer.size) {
+        val read = input.read(buffer, offset, buffer.size - offset)
+        if (read < 0) throw java.io.IOException("Connection closed.")
+        offset += read
+    }
+}
+
+private fun openMirrorSocket(host: String, port: Int, fingerprint: String): javax.net.ssl.SSLSocket {
+    val expectedPin = fingerprint.filter { it.isDigit() || it.lowercaseChar() in 'a'..'f' }.lowercase()
+    val trustManager = object : javax.net.ssl.X509TrustManager {
+        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+        override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {
+            if (chain.isEmpty()) throw java.security.cert.CertificateException("No certificate.")
+            val actual = java.security.MessageDigest.getInstance("SHA-256").digest(chain[0].encoded).joinToString("") { "%02x".format(it) }
+            if (!java.security.MessageDigest.isEqual(actual.toByteArray(), expectedPin.toByteArray())) throw java.security.cert.CertificateException("Fingerprint mismatch.")
+        }
+    }
+    val tls = javax.net.ssl.SSLContext.getInstance("TLS")
+    tls.init(null, arrayOf(trustManager), java.security.SecureRandom())
+    val raw = java.net.Socket()
+    raw.connect(java.net.InetSocketAddress(host, port), 6000)
+    val secure = tls.socketFactory.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
+    secure.startHandshake()
+    return secure
+}
+
+@Composable
 private fun MorePage(onNavigate: (String) -> Unit) {
-    PageHeader("More", "Photos, sharing options, and app settings.")
-    listOf(
-        "Photos" to "Share photos you choose",
-        "Screen" to "Show this phone on the desktop",
-        "Notifications" to "Forward selected notifications",
-        "Clipboard" to "Share plain text when enabled",
-        "Settings" to "Appearance and downloads",
-        "About" to "Version and project links",
-    ).forEach { (destination, detail) ->
+    listOf("Display", "Photos", "Screen", "Desktop", "Notifications", "Clipboard", "Settings", "About").forEach { destination ->
         Card(modifier = Modifier.fillMaxWidth().clickable { onNavigate(destination) }) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -1406,33 +2333,63 @@ private fun MorePage(onNavigate: (String) -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 DestinationIcon(destination)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(destination, style = MaterialTheme.typography.titleMedium)
-                    Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                Text(destination, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             }
         }
     }
 }
 
 @Composable
+private fun AppIconImage(packageName: String, size: androidx.compose.ui.unit.Dp) {
+    val context = LocalContext.current
+    val bitmap = remember(packageName) {
+        runCatching {
+            val encoded = InstalledApps.iconBase64(context, packageName)
+            if (encoded.isBlank()) null
+            else {
+                val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+        }.getOrNull()
+    }
+    if (bitmap != null) {
+        androidx.compose.foundation.Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.size(size),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                packageName.take(1).uppercase(),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun AboutPage(onOpenLink: (String) -> Unit) {
-    PageHeader("About", "Private phone companion for Linux.")
-    SectionCard(
-        "Link to Linux · ${BuildConfig.VERSION_NAME}",
-        "Pair over your local network. Share files and photos, control media, use remote input, and opt in to notifications and clipboard sharing.",
-    )
-    SectionCard("Built by Young Jay", "An independent project from YoungTechsperts.")
+    SectionCard("Link to Linux · ${BuildConfig.VERSION_NAME}")
+    SectionCard("Built by Young Jay · YoungTechsperts")
     Button(onClick = { onOpenLink("https://github.com/Youngjay42-real") }, modifier = Modifier.fillMaxWidth()) { Text("GitHub profile") }
     Button(onClick = { onOpenLink("https://youngai.site") }, modifier = Modifier.fillMaxWidth()) { Text("Visit youngai.site") }
 }
 
 @Composable
-private fun SectionCard(title: String, description: String) {
+private fun SectionCard(title: String, description: String = "") {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (description.isNotBlank()) {
+                Text(description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -1440,7 +2397,7 @@ private fun SectionCard(title: String, description: String) {
 private fun pairingErrorMessage(error: Throwable, host: String, port: Int): String {
     val cause = generateSequence(error) { it.cause }.toList()
     return when {
-        cause.any { it is ConnectException } -> "The desktop refused the connection at $host:$port. On the desktop, stop and start pairing again, then scan its new QR code. Keep both devices on the same Wi-Fi and allow incoming TCP port 44888 through the desktop firewall."
+        cause.any { it is ConnectException } -> "The desktop refused the connection at $host:$port. Restart pairing and scan the QR for the connection you are using (Wi-Fi, Ethernet, or USB / wired). Allow incoming TCP port 44888 through the desktop firewall."
         cause.any { it is SocketTimeoutException } -> "The desktop did not respond. Check that it is awake, both devices are on the same network, and pairing is still active; then scan a fresh QR code."
         cause.any { it is CertificateException } -> error.message ?: "The desktop certificate did not match. Stop pairing and scan the current desktop QR code again."
         else -> error.message ?: "Pairing failed. Start a fresh pairing session on the desktop and scan its QR code again."
@@ -1505,13 +2462,43 @@ internal fun readPhoneStatus(context: Context): JSONObject {
     val plugged = (batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
     val root = Environment.getDataDirectory()
     val stats = android.os.StatFs(root.path)
-    return JSONObject()
+    val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+    val capabilities = connectivity?.let { it.getNetworkCapabilities(it.activeNetwork) }
+    val wifiConnected = capabilities?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+    val wifiEnabled = runCatching {
+        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager)?.isWifiEnabled
+    }.getOrNull() ?: false
+    val cellularConnected = capabilities?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
+    val operatorName = runCatching {
+        (context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager)
+            ?.networkOperatorName?.trim().orEmpty()
+    }.getOrDefault("")
+    val bluetoothEnabled = runCatching {
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)
+            ?.adapter?.isEnabled
+    }.getOrNull()
+    val status = JSONObject()
         .put("kind", "device.status")
         .put("battery_percent", percent)
         .put("charging", plugged)
         .put("storage_total_bytes", stats.totalBytes)
         .put("storage_free_bytes", stats.availableBytes)
         .put("model", "${Build.MANUFACTURER} ${Build.MODEL}".take(100))
+        .put("wifi_enabled", wifiEnabled)
+        .put("wifi_connected", wifiConnected)
+        .put("cellular_state", if (cellularConnected) "connected" else "disconnected")
+        .put("android_version", Build.VERSION.RELEASE.take(40))
+        .put("apps_supported", true)
+        .put("control_ready", PhoneControlService.ready(context))
+        .put(
+            "control_allowed",
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean("allow_desktop_control", false),
+        )
+        .put("screen_share_active", ScreenShareStatus.active.value)
+    if (operatorName.isNotBlank()) status.put("network_operator", operatorName.take(80))
+    if (bluetoothEnabled != null) status.put("bluetooth_enabled", bluetoothEnabled)
+    return status
 }
 
 private fun requestBackgroundConnectionExemption(context: Context) {
@@ -1602,6 +2589,21 @@ data class DesktopFileOffer(
             mimeType = value.optString("mime_type", "application/octet-stream"),
             category = value.optString("category", "file"),
         )
+    }
+}
+
+internal object NavigationRequest {
+    val page = MutableStateFlow<String?>(null)
+    val action = MutableStateFlow<String?>(null)
+
+    fun request(target: String, pageAction: String? = null) {
+        action.value = pageAction
+        page.value = target
+    }
+
+    fun consume() {
+        page.value = null
+        action.value = null
     }
 }
 

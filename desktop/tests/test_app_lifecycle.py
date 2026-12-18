@@ -20,7 +20,8 @@ def test_discovery_service_returns_local_candidate() -> None:
     service = LocalDiscoveryService()
     candidates = service.discover()
     assert len(candidates) >= 1
-    assert candidates[0].transport == "wifi"
+    assert candidates[0].transport in {"wifi", "usb", "ethernet", "local"}
+    assert candidates[0].port == 44888
     assert "Linux Desktop" in candidates[0].name
 
 

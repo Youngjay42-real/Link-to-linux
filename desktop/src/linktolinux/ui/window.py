@@ -10,6 +10,9 @@ import webbrowser
 from urllib.parse import urlencode
 from typing import TYPE_CHECKING, Any
 
+from linktolinux.ui.app_window import AppStreamWindow
+from linktolinux.ui.phone_window import PhoneWindow
+
 if TYPE_CHECKING:
     from linktolinux.application import LinkToLinuxApplication
 
@@ -33,6 +36,7 @@ _LOGGER = logging.getLogger(__name__)
 _PAGE_META: tuple[tuple[str, str, str], ...] = (
     ("home", "Home", "go-home-symbolic"),
     ("devices", "Devices", "phone-symbolic"),
+    ("display", "Link Display", "video-display-symbolic"),
     ("files", "Files", "folder-symbolic"),
     ("photos", "Photos", "image-x-generic-symbolic"),
     ("notifications", "Notifications", "preferences-system-notifications-symbolic"),
@@ -46,6 +50,7 @@ _PAGE_META: tuple[tuple[str, str, str], ...] = (
 _PAGE_SUBTITLES = {
     "home": "Connection status and quick actions",
     "devices": "Pair or manage trusted phones",
+    "display": "Extend, mirror and control across devices",
     "files": "Send and receive files",
     "photos": "Browse phone photos",
     "notifications": "Opt-in notification forwarding",
@@ -83,9 +88,14 @@ class LinkToLinuxWindow:
         self.model.pairing_server.add_file_listener(self._on_file_received)
         self.model.pairing_server.add_file_sent_listener(self._on_desktop_file_sent)
         self.model.pairing_server.add_mirror_listener(self._on_mirror_frame)
-        self._mirror_picture: Any = None
-        self._mirror_status: Any = None
+        self.model.pairing_server.add_mirror_rgb_listener(self._on_mirror_rgb_frame)
+        self.model.pairing_server.add_mirror_audio_listener(self._on_mirror_audio)
+        self.model.pairing_server.add_mirror_event_listener(self._on_mirror_event)
+        self.model.pairing_server.add_desktop_mirror_stats_listener(self._on_desktop_mirror_stats)
+        self.model.link_display.on_change = self._on_link_display_changed
+        self._phone_window: PhoneWindow | None = None
         self._mirror_pending: bytes | None = None
+        self._mirror_frames_received = False
         self._mirror_lock = threading.Lock()
         self.model.pairing_server.add_transfer_progress_listener(self._on_transfer_progress)
         self.model.pairing_server.add_clipboard_listener(self._on_phone_clipboard)
@@ -117,6 +127,7 @@ class LinkToLinuxWindow:
         self._home_media_button_actions: dict[str, Any] = {}
         self._home_status_label: Any = None
         self._home_status_widgets: dict[str, Any] = {}
+        self._connectivity_rows: dict[str, Any] = {}
         self._home_media_controls: Any = None
         self._home_progress: dict[str, Any] | None = None
         self._files_progress: dict[str, Any] | None = None
@@ -127,11 +138,45 @@ class LinkToLinuxWindow:
         self._clipboard: Any = None
         self._last_remote_clipboard = ""
         self._clipboard_status_row: Any = None
+        self._recent_notification_apps = sorted(self.model.settings.muted_notification_apps)
+        self._recent_notifications: list[dict] = []
+        self._palette: Any = None
         self._status_refresh_source = 0
         self._photo_page_connected = self.model.pairing_server.session_connected
+        self._photo_query = ""
+        self._photo_collection = "recent"
         self._remote_page_connected = self.model.pairing_server.session_connected
         self._update_banner: Any = None
         self._update_banner_info: dict | None = None
+        self._apps_flow: Any = None
+        self._apps_search: Any = None
+        self._apps_count: Any = None
+        self._apps_status: Any = None
+        self._apps_tiles: list[tuple[dict, Any]] = []
+        self._apps_recent: list[dict] = []
+        self._apps_last_request = 0.0
+        self._apps_expected_at = 0.0
+        self._apps_attempts = 0
+        self._apps_page_connected = self.model.pairing_server.session_connected
+        self._display_status: Any = None
+        self._display_share_switch: Any = None
+        self._display_control_row: Any = None
+        self._extend_button: Any = None
+        self._cross_control: Any = None
+        self._cross_status: Any = None
+        self._cross_switch: Any = None
+        self._tray: Any = None
+        self._app_windows: dict[str, Any] = {}
+        self._app_frame_at: dict[str, float] = {}
+        self._app_rgb_pending: dict[str, Any] = {}
+        self._app_rgb_queued: dict[str, bool] = {}
+        self._mirror_rgb_pending: Any = None
+        self._screen_status: Any = None
+        self._screen_switch: Any = None
+        self.model.pairing_server.add_apps_listener(self._on_apps_updated)
+        self.model.pairing_server.add_app_stream_listener(self._on_app_stream_frame)
+        self.model.pairing_server.add_app_stream_state_listener(self._on_app_stream_state)
+        self.model.pairing_server.add_phone_files_listener(self._on_phone_files)
 
     def start(self) -> int:
         return self.application.run(None)
@@ -144,8 +189,8 @@ class LinkToLinuxWindow:
         self.window = Adw.ApplicationWindow(application=application)
         self.window.connect("close-request", self._on_close_request)
         self.window.set_title("Link to Linux")
-        self.window.set_default_size(1100, 760)
-        self.window.set_size_request(720, 520)
+        self.window.set_default_size(1280, 860)
+        self.window.set_size_request(900, 640)
 
         self._install_styles()
 
@@ -197,6 +242,8 @@ class LinkToLinuxWindow:
         self.window.set_content(self._split_view)
         self.window.present()
         self._sync_sidebar_button()
+        self._install_palette_shortcut()
+        self._start_tray()
         self._status_refresh_source = GLib.timeout_add_seconds(1, self._status_tick)
         display = Gdk.Display.get_default()
         if display is not None:
@@ -213,6 +260,8 @@ class LinkToLinuxWindow:
             self._window_title.set_subtitle(_PAGE_SUBTITLES.get(name or "home", ""))
         if self._content_page is not None:
             self._content_page.set_title(title)
+        if name == "display":
+            GLib.idle_add(self._refresh_display_page)
         if self._split_view is not None and self._split_view.get_collapsed():
             self._split_view.set_show_content(True)
 
@@ -221,6 +270,85 @@ class LinkToLinuxWindow:
         if self._sidebar_button is not None:
             self._sidebar_button.set_visible(collapsed)
         return False
+
+    def _install_palette_shortcut(self) -> None:
+        """Ctrl+K opens the command palette, as in Smart Connect."""
+        if self.window is None or Gtk is None:
+            return
+        controller = Gtk.ShortcutController()
+        controller.set_scope(Gtk.ShortcutScope.GLOBAL)
+        controller.add_shortcut(Gtk.Shortcut.new(
+            Gtk.ShortcutTrigger.parse_string("<Control>k"),
+            Gtk.CallbackAction.new(lambda *_args: self._open_command_palette()),
+        ))
+        self.window.add_controller(controller)
+
+    def _open_command_palette(self) -> bool:
+        if self.window is None or Adw is None:
+            return False
+        if self._palette is not None:
+            self._palette.present()
+            return True
+        palette = Adw.Window(transient_for=self.window, modal=True, title="Commands")
+        palette.set_default_size(540, 460)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for edge in ("top", "bottom", "start", "end"):
+            getattr(content, f"set_margin_{edge}")(12)
+        search = Gtk.SearchEntry(placeholder_text="Type a page or action")
+        content.append(search)
+        listbox = Gtk.ListBox()
+        listbox.add_css_class("boxed-list")
+        listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        scroller.set_child(listbox)
+        content.append(scroller)
+        toolbar.set_content(content)
+        palette.set_content(toolbar)
+
+        def close(_window: Any = None) -> None:
+            self._palette = None
+            palette.destroy()
+
+        def choose(action: Any, _row: Any) -> None:
+            close()
+            action()
+
+        commands: list[tuple[str, str, str, Any]] = []
+        for name, title, icon_name in _PAGE_META:
+            commands.append((
+                f"Open {title}", _PAGE_SUBTITLES.get(name, ""), icon_name,
+                lambda page=name: self.stack.set_visible_child_name(page),
+            ))
+        commands.extend([
+            ("Extend to a second screen", "Add a monitor for the phone on this desktop",
+             "video-display-symbolic", self._extend_to_phone),
+            ("Ask the phone to share its screen", "Posts a notification on the phone",
+             "phone-symbolic", self._request_phone_screen_share),
+            ("Show this desktop on the phone", "Opens the phone's desktop viewer",
+             "computer-symbolic", self._request_desktop_on_phone),
+        ])
+        for title, subtitle, icon_name, action in commands:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
+            row.set_activatable(True)
+            row.connect("activated", lambda _row, callback=action: choose(callback, _row))
+            listbox.append(row)
+
+        def filter_rows(entry: Any) -> None:
+            query = entry.get_text().strip().lower()
+            for row in listbox:
+                text = f"{row.get_title()} {row.get_subtitle()}".lower()
+                row.set_visible(not query or query in text)
+
+        search.connect("search-changed", filter_rows)
+        palette.connect("close-request", lambda _window: (close(), False)[1])
+        palette.present()
+        search.grab_focus()
+        self._palette = palette
+        return True
 
     def _toggle_sidebar(self, _button: Any) -> None:
         if self._split_view is None or not self._split_view.get_collapsed():
@@ -231,6 +359,23 @@ class LinkToLinuxWindow:
         if self._status_refresh_source:
             GLib.source_remove(self._status_refresh_source)
             self._status_refresh_source = 0
+        if self._phone_window is not None:
+            self._phone_window.stop()
+        if self._cross_control is not None:
+            self._cross_control.stop()
+            self._cross_control = None
+        if getattr(self, "_display_apply_source", 0):
+            GLib.source_remove(self._display_apply_source)
+            self._display_apply_source = 0
+        try:
+            from linktolinux.services.virtual_display import get_virtual_display_manager
+
+            manager = get_virtual_display_manager()
+            if manager.active:
+                manager.stop()
+        except Exception:
+            pass
+        self.model.link_display.end()
         self.model.update_checker.stop_periodic_checks()
         self.model.pairing_server.stop()
         return False
@@ -311,8 +456,10 @@ class LinkToLinuxWindow:
             GLib.idle_add(self._refresh_paired_pages, device_name)
 
     def _on_phone_status(self, _device_id: str, _status: dict) -> None:
+        self.model.link_display.update_phone_capabilities(_status)
         if GLib is not None:
             GLib.idle_add(self._update_home_status)
+            GLib.idle_add(self._update_phone_display_state)
             connected = self.model.pairing_server.session_connected
             if connected != self._photo_page_connected:
                 self._photo_page_connected = connected
@@ -320,6 +467,23 @@ class LinkToLinuxWindow:
             if connected != self._remote_page_connected:
                 self._remote_page_connected = connected
                 GLib.idle_add(self._refresh_remote_if_visible)
+
+    def _update_phone_display_state(self) -> bool:
+        status = self.model.pairing_server.latest_status
+        if self._phone_window is not None:
+            self._phone_window.update_phone_state(status)
+            if self._phone_window.window.get_visible():
+                if status.get("screen_share_active"):
+                    if not self._phone_window.picture.get_paintable():
+                        self._phone_window.set_status("The phone is sharing its screen, waiting for frames…")
+                else:
+                    self._mirror_frames_received = False
+                    self._phone_window.set_status("Screen sharing stopped on the phone.")
+        self._refresh_display_page()
+        if self._screen_status is not None and self._screen_switch is not None:
+            self._screen_switch.set_active(self.model.settings.screen_share_enabled)
+            self._screen_status.set_text(self._screen_status_text())
+        return False
 
     def _refresh_remote_if_visible(self) -> bool:
         if self.stack is not None and self.stack.get_visible_child_name() == "remote":
@@ -426,11 +590,35 @@ class LinkToLinuxWindow:
                 if age is not None
                 else "Not connected"
             )
+        if self._connectivity_rows:
+            wifi_enabled = phone.get("wifi_enabled")
+            wifi_connected = phone.get("wifi_connected")
+            self._connectivity_rows["wifi"].set_subtitle(
+                "Connected" if wifi_connected is True
+                else "Enabled, not connected" if wifi_enabled is True or wifi_connected is False
+                else "Off" if wifi_enabled is False
+                else "Waiting for phone"
+            )
+            cellular = phone.get("cellular_state")
+            operator = phone.get("network_operator")
+            self._connectivity_rows["cellular"].set_subtitle(
+                (f"{operator} · mobile data" if operator else "Mobile data connected")
+                if cellular == "connected"
+                else "Not connected" if cellular == "disconnected"
+                else "Waiting for phone"
+            )
+            bluetooth = phone.get("bluetooth_enabled")
+            self._connectivity_rows["bluetooth"].set_subtitle(
+                "On" if bluetooth is True else "Off" if bluetooth is False else "Waiting for phone"
+            )
+            self._connectivity_rows["android"].set_subtitle(
+                str(phone.get("android_version")) if phone.get("android_version") else "Waiting for phone"
+            )
         if self._files_choose_button is not None:
             self._files_choose_button.set_sensitive(connected)
         if self._files_queue_status is not None and self._files_connected_shown != connected:
             self._files_queue_status.set_text(
-                "Waiting for a phone connection." if not connected else "Ready · maximum 2 GB per file"
+                "Waiting for a phone connection." if not connected else "Ready · limited only by available storage"
             )
             self._files_connected_shown = connected
         if self._clipboard_status_row is not None:
@@ -446,7 +634,55 @@ class LinkToLinuxWindow:
 
     def _status_tick(self) -> bool:
         self._update_home_status()
+        self._check_apps_request()
+        self._update_tray()
+        if self.stack is not None and self.stack.get_visible_child_name() == "display":
+            self._refresh_display_page()
         return True
+
+    def _on_link_display_changed(self) -> None:
+        if GLib is not None:
+            GLib.idle_add(self._refresh_display_page)
+
+    def _on_desktop_mirror_stats(self, event: dict) -> None:
+        self.model.link_display.mark_event(event)
+        if GLib is not None:
+            GLib.idle_add(self._refresh_display_page)
+
+    def _start_tray(self) -> None:
+        """Register the tray icon with the phone status in its tooltip."""
+        from linktolinux.services.tray import TrayIcon
+
+        self._tray = TrayIcon(on_show=self._show_from_tray, on_quit=self._quit_from_tray)
+        self._tray.start()
+        self._update_tray()
+
+    def _show_from_tray(self) -> None:
+        if self.window is not None:
+            self.window.present()
+
+    def _quit_from_tray(self) -> None:
+        if self.application is not None:
+            self.application.quit()
+
+    def _update_tray(self) -> None:
+        if self._tray is None:
+            return
+        server = self.model.pairing_server
+        status = server.latest_status
+        if not server.session_connected:
+            self._tray.update(False, "Link to Linux", "No phone connected")
+            return
+        name = str(status.get("device_name") or status.get("model") or "Phone")
+        battery = status.get("battery_percent")
+        parts = [name]
+        if isinstance(battery, int):
+            parts.append(f"{battery}%" + (" charging" if status.get("charging") else ""))
+        if status.get("wifi_connected") is True:
+            parts.append("Wi-Fi")
+        elif status.get("wifi_enabled") is False:
+            parts.append("No Wi-Fi")
+        self._tray.update(True, "Link to Linux", " · ".join(parts))
 
     def _on_file_received(self, received: dict) -> None:
         if GLib is not None:
@@ -523,8 +759,23 @@ class LinkToLinuxWindow:
             GLib.idle_add(self._apply_remote_clipboard, text)
 
     def _on_phone_notification(self, notification: dict) -> None:
-        if self.model.notification_service.filter.enabled and GLib is not None:
-            GLib.idle_add(self._show_phone_notification, notification)
+        if GLib is not None:
+            GLib.idle_add(self._handle_phone_notification, notification)
+
+    def _handle_phone_notification(self, notification: dict) -> bool:
+        app_name = str(notification.get("app_name", "Phone"))[:120]
+        if app_name in self._recent_notification_apps:
+            self._recent_notification_apps.remove(app_name)
+        self._recent_notification_apps.insert(0, app_name)
+        del self._recent_notification_apps[20:]
+        if str(notification.get("id", "")):
+            self._recent_notifications.insert(0, notification)
+            del self._recent_notifications[8:]
+        if self.model.notification_service.filter.should_sync(app_name):
+            self._show_phone_notification(notification)
+        if self.stack is not None and self.stack.get_visible_child_name() == "notifications":
+            self._refresh_page("notifications")
+        return False
 
     def _show_phone_notification(self, notification: dict) -> bool:
         app = notification.get("app_name", "Phone")
@@ -536,6 +787,10 @@ class LinkToLinuxWindow:
         item.set_icon(Gio.ThemedIcon.new("preferences-system-notifications-symbolic"))
         self.application.send_notification(None, item)
         return False
+
+    def _on_phone_files(self, _entries: list[dict]) -> None:
+        if GLib is not None:
+            GLib.idle_add(self._refresh_page, "files")
 
     def _on_phone_photos(self, _photos: list[dict]) -> None:
         if GLib is not None:
@@ -631,6 +886,50 @@ class LinkToLinuxWindow:
                 padding: 2px 10px;
                 font-weight: 600;
             }
+            .display-hero {
+                background-color: @card_bg_color;
+                color: @card_fg_color;
+                border: 1px solid @borders;
+                border-radius: 12px;
+                padding: 16px;
+            }
+            .display-tile {
+                background-color: alpha(@card_fg_color, 0.05);
+                color: @card_fg_color;
+                border: 1px solid @borders;
+                border-radius: 10px;
+                padding: 10px 8px;
+            }
+            .display-tile:hover {
+                background-color: alpha(@card_fg_color, 0.11);
+            }
+            .display-tile-active {
+                background-color: @accent_bg_color;
+                border-color: @accent_bg_color;
+            }
+            .display-tile-active label {
+                color: @accent_fg_color;
+            }
+            .display-preview {
+                background-color: alpha(@card_fg_color, 0.05);
+                border-radius: 10px;
+            }
+            .display-muted {
+                opacity: 0.68;
+                font-size: 12px;
+            }
+            .display-warn {
+                opacity: 0.9;
+                font-weight: 600;
+                font-size: 12px;
+            }
+            .display-state {
+                font-weight: 600;
+            }
+            .display-value {
+                font-weight: 700;
+                font-size: 15px;
+            }
             """
         )
         Gtk.StyleContext.add_provider_for_display(
@@ -641,6 +940,7 @@ class LinkToLinuxWindow:
         builders = {
             "home": self._home_page,
             "devices": self._devices_page,
+            "display": self._display_page,
             "files": self._files_page,
             "photos": self._photos_page,
             "notifications": self._notifications_page,
@@ -699,14 +999,14 @@ class LinkToLinuxWindow:
         return frame, content
 
     @staticmethod
-    def _scroll(page: Any) -> Any:
+    def _scroll(page: Any, maximum_size: int = 840) -> Any:
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_hexpand(True)
         scroll.set_vexpand(True)
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(840)
-        clamp.set_tightening_threshold(640)
+        clamp.set_maximum_size(maximum_size)
+        clamp.set_tightening_threshold(min(640, maximum_size))
         clamp.set_child(page)
         scroll.set_child(clamp)
         return scroll
@@ -870,6 +1170,17 @@ class LinkToLinuxWindow:
         self._update_home_status()
         page.append(metrics)
 
+        connectivity, connectivity_content = self._card("Connection", "Radios and software reported by the phone.")
+        self._connectivity_rows = {}
+        for key, title in (("wifi", "Wi-Fi"), ("cellular", "Cellular"), ("bluetooth", "Bluetooth")):
+            row = Adw.ActionRow(title=title, subtitle="Waiting for phone")
+            connectivity_content.append(row)
+            self._connectivity_rows[key] = row
+        android_row = Adw.ActionRow(title="Android version", subtitle="Waiting for phone")
+        connectivity_content.append(android_row)
+        self._connectivity_rows["android"] = android_row
+        page.append(connectivity)
+
         page.append(self._feature_summary())
         self._apply_transfer_progress(self.model.pairing_server.transfer_progress())
         shell.append(self._scroll(page))
@@ -878,6 +1189,1600 @@ class LinkToLinuxWindow:
             self._update_banner_info = None
             self.show_update_banner(info)
         return shell
+
+    def _apps_page(self) -> Any:
+        self._apps_flow = None
+        self._apps_tiles = []
+        page, _ = self._page("Apps", "Launch a phone app and show it in the desktop phone window.")
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Search apps…")
+        search.set_hexpand(True)
+        search.connect("search-changed", self._on_app_search_changed)
+        self._apps_search = search
+        toolbar.append(search)
+        count = Gtk.Label(label="— apps")
+        count.add_css_class("dim-label")
+        self._apps_count = count
+        toolbar.append(count)
+        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        refresh.set_tooltip_text("Refresh installed apps")
+        refresh.connect("clicked", lambda _button: self._request_apps(force=True))
+        toolbar.append(refresh)
+        mirror = Gtk.Button(label="Mirror phone display")
+        mirror.connect("clicked", lambda _button: self.stack.set_visible_child_name("screen"))
+        toolbar.append(mirror)
+        page.append(toolbar)
+
+        self._apps_status = Gtk.Label(
+            label=self.model.pairing_server.apps_message,
+            xalign=0,
+            wrap=True,
+        )
+        self._apps_status.add_css_class("dim-label")
+        page.append(self._apps_status)
+
+        recent_frame, recent_content = self._card("Recent", "Apps launched from this desktop in this session.")
+        self._apps_recent_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        recent_content.append(self._apps_recent_box)
+        page.append(recent_frame)
+        self._render_recent_apps()
+
+        all_frame, all_content = self._card("All apps", "The list comes from the phone only when this page asks for it.")
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(8)
+        flow.set_min_children_per_line(2)
+        flow.set_column_spacing(6)
+        flow.set_row_spacing(6)
+        flow.set_homogeneous(True)
+        self._apps_flow = flow
+        all_content.append(flow)
+        page.append(all_frame)
+        self._render_apps(self.model.pairing_server.latest_apps)
+        self._ensure_apps_loaded()
+        return self._scroll(page)
+
+    def _request_apps(self, force: bool = False, retry: bool = False) -> None:
+        server = self.model.pairing_server
+        if self._apps_status is not None:
+            self._apps_status.set_text(server.apps_message)
+        if not server.session_connected:
+            if self._apps_status is not None:
+                self._apps_status.set_text("Connect a phone to load its installed apps.")
+            return
+        now = time.monotonic()
+        if not force and now - self._apps_last_request < 10:
+            return
+        self._apps_last_request = now
+        self._apps_attempts = self._apps_attempts + 1 if retry else 1
+        server.request_apps()
+        # Give the phone more time than its 15-second request timeout, so a
+        # retry cannot replace the request token while a page is still coming.
+        self._apps_expected_at = now + 20
+        if self._apps_status is not None:
+            prefix = f"Retrying ({self._apps_attempts} of 3). " if retry else ""
+            self._apps_status.set_text(f"{prefix}Loading installed apps from the phone…")
+
+    def _ensure_apps_loaded(self) -> None:
+        server = self.model.pairing_server
+        if server.apps_pending or server.latest_apps:
+            return
+        if server.session_connected:
+            self._request_apps()
+
+    def _check_apps_request(self) -> None:
+        if not self._apps_expected_at or self._apps_status is None:
+            return
+        if time.monotonic() < self._apps_expected_at:
+            return
+        self._apps_expected_at = 0.0
+        server = self.model.pairing_server
+        if server.apps_pending:
+            visible = self.stack is not None and self.stack.get_visible_child_name() == "apps"
+            if visible and server.session_connected and self._apps_attempts < 3:
+                self._request_apps(retry=True)
+            else:
+                self._apps_status.set_text(
+                    "The phone did not answer the app list request. Tap refresh to try again."
+                )
+            return
+        if server.latest_apps:
+            self._render_apps(server.latest_apps)
+            return
+        if not server.session_connected:
+            self._apps_status.set_text("The phone disconnected before sending its app list.")
+            return
+        if not self.model.phone_status.get("apps_supported"):
+            self._apps_status.set_text(
+                "This phone's Link to Linux app is out of date and cannot send its app list. "
+                "Install the current Android APK, reconnect, then tap refresh."
+            )
+        else:
+            self._apps_status.set_text(
+                "The phone did not answer the app list request. Tap refresh to try again."
+            )
+
+    def _on_app_search_changed(self, entry: Any) -> None:
+        needle = entry.get_text().strip().lower()
+        for app, button in self._apps_tiles:
+            label = str(app.get("label", ""))
+            package = str(app.get("package", ""))
+            button.set_visible(not needle or needle in f"{label} {package}".lower())
+
+    def _on_apps_updated(self, apps: list[dict]) -> None:
+        def apply() -> bool:
+            # A page can arrive while the desktop is still collecting later
+            # pages. Keep a watchdog for the next page instead of assuming the
+            # whole catalog is complete.
+            self._apps_expected_at = (
+                time.monotonic() + 20 if self.model.pairing_server.apps_pending else 0.0
+            )
+            self._apps_attempts = 0
+            self._render_apps(apps)
+            return False
+
+        if GLib is not None:
+            GLib.idle_add(apply)
+        else:
+            apply()
+
+    def _render_apps(self, apps: list[dict]) -> None:
+        if self._apps_flow is None:
+            return
+        child = self._apps_flow.get_first_child()
+        while child is not None:
+            self._apps_flow.remove(child)
+            child = self._apps_flow.get_first_child()
+        self._apps_tiles = []
+        for app in apps:
+            button = Gtk.Button()
+            button.add_css_class("flat")
+            button.set_tooltip_text(str(app.get("package", "")))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            box.set_halign(Gtk.Align.CENTER)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.append(self._app_icon_widget(app.get("icon")))
+            label = Gtk.Label(label=str(app.get("label", "Android app")))
+            label.set_xalign(0.5)
+            label.set_justify(Gtk.Justification.CENTER)
+            label.set_wrap(True)
+            label.set_max_width_chars(14)
+            if Pango is not None:
+                label.set_ellipsize(Pango.EllipsizeMode.END)
+            box.append(label)
+            button.set_child(box)
+            button.connect("clicked", lambda _button, package=app.get("package", ""): self._launch_app(str(package)))
+            self._apps_flow.append(button)
+            self._apps_tiles.append((app, button))
+        if self._apps_count is not None:
+            self._apps_count.set_text(f"{len(apps)} apps" if apps else "— apps")
+        if self._apps_status is not None:
+            self._apps_status.set_text(self.model.pairing_server.apps_message)
+        if self._apps_search is not None:
+            self._on_app_search_changed(self._apps_search)
+
+    def _app_icon_widget(self, encoded: Any) -> Any:
+        if isinstance(encoded, str) and encoded and GdkPixbuf is not None:
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+                loader = GdkPixbuf.PixbufLoader()
+                loader.write(raw)
+                loader.close()
+                pixbuf = loader.get_pixbuf()
+                if pixbuf is not None:
+                    # Keep the received resolution. GTK scales the texture for
+                    # the current scale factor, so a 96 px phone icon stays
+                    # sharp at 48 logical pixels on HiDPI displays.
+                    image = Gtk.Image.new_from_pixbuf(pixbuf)
+                    image.set_pixel_size(48)
+                    return image
+            except Exception:
+                pass
+        image = Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
+        image.set_pixel_size(48)
+        image.add_css_class("dim-label")
+        return image
+
+    def _launch_app(self, package: str) -> None:
+        try:
+            accepted = self.model.pairing_server.launch_app(package, stream=True)
+        except ValueError as error:
+            if self._apps_status is not None:
+                self._apps_status.set_text(str(error))
+            return
+        if not accepted:
+            if self._apps_status is not None:
+                self._apps_status.set_text("Connect a phone before launching an app.")
+            return
+        app = next((item for item in self.model.pairing_server.latest_apps if item.get("package") == package), None)
+        label = str(app.get("label", "The app")) if app else "The app"
+        # The app opens in its own window so the phone screen can stay free.
+        self._open_app_window(package, label)
+        if app is not None and app not in self._apps_recent:
+            self._apps_recent.insert(0, dict(app))
+            self._apps_recent = self._apps_recent[:4]
+            self._render_recent_apps()
+        if self._apps_status is not None:
+            if not self.model.settings.screen_share_enabled:
+                self._apps_status.set_text(
+                    f"Asked the phone to open {label}. Turn on Allow screen sharing on the Display page "
+                    "so the app can stream into its new window."
+                )
+            else:
+                self._apps_status.set_text(
+                    f"Asked the phone to open {label} in its own window. Check the phone: accept "
+                    "Android's capture prompt and pick this app, so the phone stays free."
+                )
+
+    def _open_app_window(self, package: str, label: str) -> None:
+        existing = self._app_windows.get(package)
+        if existing is not None:
+            existing.present()
+            return
+        # Only one phone app can stream at a time, so switch to the new one
+        # instead of leaving older windows on screen showing a frozen picture.
+        for other_package, other in list(self._app_windows.items()):
+            if other_package == package:
+                continue
+            other.close()
+            self._app_windows.pop(other_package, None)
+            self._app_rgb_pending.pop(other_package, None)
+            self._app_rgb_queued.pop(other_package, None)
+        try:
+            window = AppStreamWindow(
+                self,
+                self.model,
+                package,
+                label,
+                on_stop=lambda p=package: self.model.pairing_server.stop_app_mirror(),
+            )
+        except RuntimeError as error:
+            _LOGGER.warning("The app window could not open: %s", error)
+            return
+        window.window.connect("close-request", lambda _window: window.close() or True)
+        self._app_windows[package] = window
+        window.present()
+
+    def _on_app_stream_frame(self, package: str, jpeg: bytes) -> None:
+        window = self._app_windows.get(package)
+        if window is None:
+            return
+        now = time.monotonic()
+        if now - self._app_frame_at.get(package, 0.0) < 0.1:
+            return
+        self._app_frame_at[package] = now
+
+        def apply() -> bool:
+            window.set_frame(jpeg)
+            return False
+
+        if GLib is not None:
+            GLib.idle_add(apply)
+        else:
+            apply()
+
+    def _on_app_stream_rgb_frame(self, package: str, frame: bytes, width: int, height: int) -> None:
+        if package not in self._app_windows:
+            return
+        if package in self._app_rgb_pending:
+            self.model.link_display.mark_dropped()
+        self.model.link_display.mark_frame(len(frame), width, height)
+        self._app_rgb_pending[package] = (frame, width, height)
+        if self._app_rgb_queued.get(package):
+            return
+        self._app_rgb_queued[package] = True
+        if GLib is not None:
+            GLib.idle_add(self._show_app_rgb_frame, package)
+        else:
+            self._show_app_rgb_frame(package)
+
+    def _show_app_rgb_frame(self, package: str) -> bool:
+        self._app_rgb_queued[package] = False
+        pending = self._app_rgb_pending.pop(package, None)
+        window = self._app_windows.get(package)
+        if pending is None or window is None:
+            return False
+        window.set_rgb_frame(*pending)
+        return False
+
+    def _on_app_stream_state(self, package: str, message: str, active: bool) -> None:
+        window = self._app_windows.get(package)
+        if window is None:
+            return
+
+        def apply() -> bool:
+            window.set_status(message if active else "The phone stopped streaming this app.")
+            return False
+
+        if GLib is not None:
+            GLib.idle_add(apply)
+        else:
+            apply()
+
+    def _render_recent_apps(self) -> None:
+        box = self._apps_recent_box
+        if box is None:
+            return
+        child = box.get_first_child()
+        while child is not None:
+            box.remove(child)
+            child = box.get_first_child()
+        if not self._apps_recent:
+            empty = Gtk.Label(label="Launch an app and it will appear here.", xalign=0)
+            empty.add_css_class("dim-label")
+            box.append(empty)
+            return
+        for app in self._apps_recent:
+            button = Gtk.Button()
+            button.add_css_class("flat")
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            inner.append(self._app_icon_widget(app.get("icon")))
+            label = Gtk.Label(label=str(app.get("label", "Android app")), xalign=0)
+            inner.append(label)
+            button.set_child(inner)
+            button.connect("clicked", lambda _button, package=app.get("package", ""): self._launch_app(str(package)))
+            box.append(button)
+
+    def _display_page(self) -> Any:
+        from linktolinux.services.link_display import MODES, PROFILES
+
+        self._display_updating = True
+        self._display_status = None
+        self._display_share_switch = None
+        self._display_control_row = None
+        self._extend_button = None
+        self._display_stat_labels = {}
+        self._display_stat_rows = {}
+        self._display_overlay_switch = None
+        self._display_apply_source = 0
+        self._display_saved_prefs = None
+        self._display_controls = {}
+        self._display_mode_buttons = {}
+        self._display_selected_device = ""
+        self._display_state_label = None
+        self._display_session_label = None
+        self._display_preview = None
+        self._display_mode_hint = None
+        self._display_device_title = None
+        self._display_device_detail = None
+        self._display_apply_button = None
+        self._display_revert_button = None
+        self._display_pause_button = None
+        self._display_connect_button = None
+        self._display_disconnect_button = None
+
+        page, _ = self._page(
+            "Link Display",
+            "Use your phone as a second screen, or share a screen.",
+        )
+        prefs = self.model.link_display.prefs
+        snapshot = self.model.link_display.snapshot()
+        capabilities = snapshot["capabilities"]
+
+        # -- Device selector -------------------------------------------------
+        phone_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        phone_card.add_css_class("display-hero")
+        text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        text_col.set_hexpand(True)
+        self._display_device_title = Gtk.Label(label="No phone paired", xalign=0)
+        self._display_device_title.add_css_class("title-2")
+        self._display_device_detail = Gtk.Label(label="", xalign=0, wrap=True)
+        self._display_device_detail.add_css_class("display-muted")
+        text_col.append(self._display_device_title)
+        text_col.append(self._display_device_detail)
+        phone_card.append(text_col)
+
+        trusted = self.model.pairing_server.trusted_devices
+        connected = self.model.pairing_server.session_connected
+        connected_id = self.model.pairing_server.connected_device_id
+        connected_name = self.model.pairing_server.connected_device_name or str(
+            self.model.pairing_server.latest_status.get("device_name") or ""
+        )
+        names: list[str] = []
+        ids_by_name: dict[str, str] = {}
+        for device_id in sorted(self.model.settings.paired_devices):
+            name = trusted.get(device_id, {}).get("name") or device_id
+            names.append(name)
+            ids_by_name[name] = device_id
+        if connected and connected_name and connected_name not in names:
+            names.insert(0, connected_name)
+            ids_by_name[connected_name] = connected_id
+        selector_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        selector_label = Gtk.Label(label="Device", xalign=0)
+        selector_label.add_css_class("display-muted")
+        selector_col.append(selector_label)
+        if names:
+            selector = Gtk.DropDown.new_from_strings(names)
+            if connected_name in names:
+                selector.set_selected(names.index(connected_name))
+                self._display_selected_device = ids_by_name.get(connected_name, "")
+            else:
+                self._display_selected_device = ids_by_name.get(names[0], "")
+            selector.connect("notify::selected", self._on_display_device_selected, names, ids_by_name)
+            selector_col.append(selector)
+        else:
+            no_device = Gtk.Label(label="Pair a phone in Devices", xalign=0)
+            selector_col.append(no_device)
+        phone_card.append(selector_col)
+        page.append(phone_card)
+
+        # -- Mode selector ---------------------------------------------------
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        mode_row.set_homogeneous(True)
+        icons = {
+            "extend": "video-display-symbolic",
+            "mirror_linux": "computer-symbolic",
+            "mirror_android": "phone-symbolic",
+            "remote_desktop": "input-mouse-symbolic",
+        }
+        for mode, label in MODES.items():
+            button = Gtk.Button()
+            button.add_css_class("display-tile")
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            tile.set_halign(Gtk.Align.CENTER)
+            icon = Gtk.Image.new_from_icon_name(icons.get(mode, "video-display-symbolic"))
+            icon.set_pixel_size(26)
+            tile.append(icon)
+            title = Gtk.Label(label=label, justify=Gtk.Justification.CENTER)
+            tile.append(title)
+            button.set_child(tile)
+            button.connect("clicked", lambda _button, selected=mode: self._display_set_mode(selected))
+            mode_row.append(button)
+            self._display_mode_buttons[mode] = button
+        page.append(mode_row)
+        self._display_mode_hint = Gtk.Label(label="", xalign=0, wrap=True)
+        self._display_mode_hint.add_css_class("display-muted")
+        page.append(self._display_mode_hint)
+
+        # Start sits under the mode, so choosing Extend does not mean scrolling
+        # past the preview and settings.
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_homogeneous(True)
+        self._display_connect_button = Gtk.Button(label="Start extend")
+        self._display_connect_button.add_css_class("suggested-action")
+        self._display_connect_button.connect("clicked", lambda _button: self._display_connect())
+        self._display_pause_button = Gtk.Button(label="Pause")
+        self._display_pause_button.connect("clicked", lambda _button: self._display_toggle_pause())
+        self._display_pause_button.set_sensitive(False)
+        disconnect_button = Gtk.Button(label="Disconnect")
+        disconnect_button.add_css_class("destructive-action")
+        disconnect_button.connect("clicked", lambda _button: self._display_disconnect())
+        self._display_disconnect_button = disconnect_button
+        buttons.append(self._display_connect_button)
+        buttons.append(self._display_pause_button)
+        buttons.append(disconnect_button)
+        page.append(buttons)
+        self._display_status = Gtk.Label(label="", xalign=0, wrap=True)
+        self._display_status.add_css_class("display-muted")
+        page.append(self._display_status)
+
+        # -- Display preview -------------------------------------------------
+        preview_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        preview_card.add_css_class("display-hero")
+        preview = Gtk.DrawingArea()
+        preview.set_content_width(360)
+        preview.set_content_height(210)
+        preview.set_hexpand(True)
+        preview.add_css_class("display-preview")
+        preview.set_draw_func(self._draw_display_preview)
+        self._display_preview = preview
+        preview_card.append(preview)
+        self._display_session_label = Gtk.Label(label="", xalign=0, wrap=True)
+        self._display_session_label.add_css_class("display-muted")
+        preview_card.append(self._display_session_label)
+        page.append(preview_card)
+
+        # -- Quick settings --------------------------------------------------
+        quick = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        quick.add_css_class("display-hero")
+        quick_title = Gtk.Label(label="Basic settings", xalign=0)
+        quick_title.add_css_class("heading")
+        quick.append(quick_title)
+        grid = Gtk.Grid(column_spacing=16, row_spacing=10)
+        grid.set_column_homogeneous(True)
+        quick.append(grid)
+
+        self._display_controls["profile"] = self._display_dropdown(
+            grid, 0, 0, "Quality profile", list(PROFILES),
+            prefs.profile if prefs.profile in PROFILES else "Balanced",
+            self._on_display_profile,
+        )
+        self._display_controls["orientation"] = self._display_dropdown(
+            grid, 0, 1, "Orientation", ["Landscape", "Portrait"],
+            "Portrait" if prefs.orientation == "portrait" else "Landscape",
+            lambda value: self._apply_display_prefs(orientation="portrait" if value == "Portrait" else "landscape"),
+        )
+        self._display_controls["audio"] = self._display_switch(
+            grid, 1, 0, "Audio", "Play sound on the other device", prefs.audio,
+            lambda active: self._apply_display_prefs(audio=active),
+        )
+        self._display_controls["touch"] = self._display_switch(
+            grid, 1, 1, "Touch input", "Tap and drag on the screen", prefs.touch,
+            lambda active: self._apply_display_prefs(touch=active),
+        )
+        page.append(quick)
+
+        # Secondary settings stay closed so the page is easy to scan.
+        more_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        more_box.set_margin_top(8)
+        more_expander = Gtk.Expander(label="More settings")
+        more_expander.set_expanded(False)
+
+        # -- Advanced settings -----------------------------------------------
+        advanced = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        advanced.add_css_class("display-hero")
+        adv_title = Gtk.Label(label="Display and input", xalign=0)
+        adv_title.add_css_class("heading")
+        advanced.append(adv_title)
+        adv_grid = Gtk.Grid(column_spacing=16, row_spacing=10)
+        adv_grid.set_column_homogeneous(True)
+        advanced.append(adv_grid)
+
+        resolutions = ["854 x 480", "1280 x 720", "1920 x 1080", "2560 x 1440", "Custom"]
+        current_resolution = f"{prefs.width} x {prefs.height}"
+        if current_resolution not in resolutions:
+            current_resolution = "Custom"
+        self._display_controls["resolution"] = self._display_dropdown(
+            adv_grid, 0, 0, "Resolution", resolutions, current_resolution,
+            self._on_display_resolution,
+        )
+        self._display_controls["fps"] = self._display_dropdown(
+            adv_grid, 0, 1, "Frame rate", ["15", "24", "30", "60"], str(prefs.fps),
+            lambda value: self._apply_display_prefs(fps=int(value), profile="Custom"),
+        )
+        self._display_controls["transport"] = self._display_dropdown(
+            adv_grid, 0, 2, "Connection", ["Automatic", "Wi-Fi", "USB"],
+            {"auto": "Automatic", "wifi": "Wi-Fi", "usb": "USB"}.get(prefs.transport, "Automatic"),
+            self._on_display_transport,
+        )
+        self._display_controls["codec"] = self._display_dropdown(
+            adv_grid, 0, 3, "Video codec", ["H.264", "Auto"], "Auto" if prefs.codec == "auto" else "H.264",
+            lambda value: self._apply_display_prefs(codec="auto" if value == "Auto" else "h264"),
+        )
+        bitrate_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bitrate_label = Gtk.Label(label="Bitrate (Mbps)", xalign=0)
+        bitrate_label.set_hexpand(True)
+        bitrate_spin = Gtk.SpinButton.new_with_range(1, 25, 1)
+        bitrate_spin.set_value(prefs.bitrate_mbps)
+        bitrate_spin.connect("value-changed", lambda widget: self._apply_display_prefs(bitrate_mbps=int(widget.get_value())))
+        bitrate_row.append(bitrate_label)
+        bitrate_row.append(bitrate_spin)
+        adv_grid.attach(bitrate_row, 0, 4, 1, 1)
+        self._display_controls["bitrate"] = bitrate_spin
+        self._display_controls["scale"] = self._display_dropdown(
+            adv_grid, 0, 5, "Display scaling", ["100%", "125%", "150%", "175%", "200%"],
+            f"{int(round(prefs.scale))}%",
+            lambda value: self._apply_display_prefs(scale=float(value.rstrip("%"))),
+        )
+
+        self._display_controls["hardware"] = self._display_switch(
+            adv_grid, 1, 0, "Hardware acceleration", "Use the H.264 hardware codec", prefs.hardware,
+            lambda active: self._apply_display_prefs(hardware=active),
+        )
+        self._display_controls["latency"] = self._display_dropdown(
+            adv_grid, 1, 1, "Latency preference", ["Low latency", "Balanced", "Smooth"],
+            {"low": "Low latency", "balanced": "Balanced", "smooth": "Smooth"}.get(prefs.latency, "Balanced"),
+            self._on_display_latency,
+        )
+        self._display_controls["input_mode"] = self._display_dropdown(
+            adv_grid, 1, 2, "Touch mode", ["Direct touch", "Trackpad"],
+            "Trackpad" if prefs.input_mode == "trackpad" else "Direct touch",
+            lambda value: self._apply_display_prefs(input_mode="trackpad" if value == "Trackpad" else "direct"),
+        )
+        sensitivity_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sensitivity_label = Gtk.Label(label="Pointer sensitivity", xalign=0)
+        sensitivity_label.set_hexpand(True)
+        sensitivity_spin = Gtk.SpinButton.new_with_range(0.2, 3.0, 0.1)
+        sensitivity_spin.set_digits(1)
+        sensitivity_spin.set_value(prefs.sensitivity)
+        sensitivity_spin.connect("value-changed", lambda widget: self._apply_display_prefs(sensitivity=float(widget.get_value())))
+        sensitivity_row.append(sensitivity_label)
+        sensitivity_row.append(sensitivity_spin)
+        adv_grid.attach(sensitivity_row, 1, 3, 1, 1)
+        self._display_controls["sensitivity"] = sensitivity_spin
+        self._display_controls["recovery"] = self._display_switch(
+            adv_grid, 1, 4, "Network recovery", "Reconnect when the link drops", prefs.auto_recover,
+            lambda active: self._apply_display_prefs(auto_recover=active),
+        )
+        self._display_controls["side"] = self._display_dropdown(
+            adv_grid, 1, 5, "Position", ["Right of desktop", "Left of desktop", "Above desktop", "Below desktop"],
+            {"right": "Right of desktop", "left": "Left of desktop", "top": "Above desktop", "bottom": "Below desktop"}.get(prefs.side, "Right of desktop"),
+            self._on_display_side,
+        )
+        self._display_controls["primary"] = self._display_switch(
+            adv_grid, 1, 6, "Primary display", "Make the extended screen primary", prefs.primary,
+            lambda active: self._apply_display_prefs(primary=active),
+        )
+
+        encoder_text = ", ".join(capabilities.hardware_encode) if capabilities.hardware_encode else "No encoder found"
+        cap_label = Gtk.Label(
+            label=(
+                f"This desktop: {capabilities.desktop} · Virtual screen: {capabilities.virtual_display} · "
+                f"Encoders: {encoder_text}. Only H.264 is available."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        cap_label.add_css_class("display-muted")
+        advanced.append(cap_label)
+        if capabilities.reason:
+            reason_label = Gtk.Label(label=capabilities.reason, xalign=0, wrap=True)
+            reason_label.add_css_class("display-warn")
+            advanced.append(reason_label)
+        more_box.append(advanced)
+
+        # -- Arrangement editor ----------------------------------------------
+        arrangement = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        arrangement.add_css_class("display-hero")
+        arr_title = Gtk.Label(label="Display arrangement", xalign=0)
+        arr_title.add_css_class("heading")
+        arrangement.append(arr_title)
+        arr_hint = Gtk.Label(
+            label="Drag the phone to another side of the desktop, or change orientation, then apply. "
+            "Changes revert by themselves after 10 seconds unless you keep them.",
+            xalign=0,
+            wrap=True,
+        )
+        arr_hint.add_css_class("display-muted")
+        arrangement.append(arr_hint)
+        arr_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        arr_buttons.set_homogeneous(True)
+        for side, label in (("left", "Left"), ("right", "Right"), ("top", "Above"), ("bottom", "Below")):
+            side_button = Gtk.Button(label=label)
+            side_button.add_css_class("display-tile")
+            side_button.connect("clicked", lambda _button, selected=side: self._arrange_display(side=selected))
+            arr_buttons.append(side_button)
+        arrangement.append(arr_buttons)
+        arr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for orientation, label in (("landscape", "Landscape"), ("portrait", "Portrait")):
+            orientation_button = Gtk.Button(label=label)
+            orientation_button.add_css_class("display-tile")
+            orientation_button.connect("clicked", lambda _button, selected=orientation: self._arrange_display(orientation=selected))
+            arr_row.append(orientation_button)
+        swap_button = Gtk.Button(label="Swap primary")
+        swap_button.add_css_class("display-tile")
+        swap_button.connect("clicked", lambda _button: self._arrange_display(primary=not self.model.link_display.prefs.primary))
+        arr_row.append(swap_button)
+        arrangement.append(arr_row)
+        apply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._display_apply_button = Gtk.Button(label="Apply arrangement")
+        self._display_apply_button.add_css_class("suggested-action")
+        self._display_apply_button.connect("clicked", lambda _button: self._apply_display_arrangement())
+        self._display_revert_button = Gtk.Button(label="Revert")
+        self._display_revert_button.connect("clicked", lambda _button: self._revert_display_arrangement())
+        self._display_revert_button.set_sensitive(False)
+        apply_row.append(self._display_apply_button)
+        apply_row.append(self._display_revert_button)
+        arrangement.append(apply_row)
+        more_box.append(arrangement)
+
+        # -- Session controls ------------------------------------------------
+        session_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        session_card.add_css_class("display-hero")
+        session_title = Gtk.Label(label="Session", xalign=0)
+        session_title.add_css_class("heading")
+        session_card.append(session_title)
+        self._display_state_label = Gtk.Label(label="Idle", xalign=0, wrap=True)
+        self._display_state_label.add_css_class("display-state")
+        session_card.append(self._display_state_label)
+
+        allow_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        allow_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        allow_text.set_hexpand(True)
+        allow_title = Gtk.Label(label="Allow phone screen sharing", xalign=0)
+        allow_sub = Gtk.Label(label="Android still shows its own capture prompt for each session.", xalign=0, wrap=True)
+        allow_sub.add_css_class("display-muted")
+        allow_text.append(allow_title)
+        allow_text.append(allow_sub)
+        allow_switch = Gtk.Switch()
+        allow_switch.set_active(self.model.settings.screen_share_enabled)
+        allow_switch.set_valign(Gtk.Align.CENTER)
+        allow_switch.connect("notify::active", self._on_display_share_toggled)
+        self._display_share_switch = allow_switch
+        allow_row.append(allow_text)
+        allow_row.append(allow_switch)
+        session_card.append(allow_row)
+
+        control_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        control_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        control_text.set_hexpand(True)
+        control_title = Gtk.Label(label="Desktop control of the phone", xalign=0)
+        control_sub = Gtk.Label(label="Allow taps, keys and scrolling from this desktop.", xalign=0, wrap=True)
+        control_sub.add_css_class("display-muted")
+        control_text.append(control_title)
+        control_text.append(control_sub)
+        control_button = Gtk.Button(label="Ask phone")
+        control_button.add_css_class("flat")
+        control_button.connect("clicked", lambda _button: self._request_phone_control())
+        control_row.append(control_text)
+        control_row.append(control_button)
+        self._display_control_row = control_row
+        session_card.append(control_row)
+        page.append(session_card)
+
+        # -- Cross Control ---------------------------------------------------
+        cross_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cross_card.add_css_class("display-hero")
+        cross_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cross_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        cross_text.set_hexpand(True)
+        cross_title = Gtk.Label(label="Cross Control", xalign=0)
+        cross_sub = Gtk.Label(
+            label="Push the pointer to the screen edge to control the phone. Needs an X11 session, "
+            "an open phone window, and desktop control allowed on the phone.",
+            xalign=0,
+            wrap=True,
+        )
+        cross_sub.add_css_class("display-muted")
+        cross_text.append(cross_title)
+        cross_text.append(cross_sub)
+        cross_switch = Gtk.Switch()
+        cross_switch.set_valign(Gtk.Align.CENTER)
+        cross_switch.connect("notify::active", self._cross_control_toggled)
+        self._cross_switch = cross_switch
+        cross_row.append(cross_text)
+        cross_row.append(cross_switch)
+        cross_card.append(cross_row)
+        self._cross_status = Gtk.Label(xalign=0, wrap=True)
+        self._cross_status.add_css_class("display-muted")
+        cross_card.append(self._cross_status)
+        more_box.append(cross_card)
+
+        # -- Performance overlay ---------------------------------------------
+        perf_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        perf_card.add_css_class("display-hero")
+        perf_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        perf_title = Gtk.Label(label="Performance", xalign=0)
+        perf_title.add_css_class("heading")
+        perf_title.set_hexpand(True)
+        perf_switch = Gtk.Switch()
+        perf_switch.set_active(True)
+        perf_switch.set_valign(Gtk.Align.CENTER)
+        perf_switch.connect("notify::active", self._toggle_display_overlay)
+        self._display_overlay_switch = perf_switch
+        perf_head.append(perf_title)
+        perf_head.append(perf_switch)
+        perf_card.append(perf_head)
+        perf_grid = Gtk.Grid(column_spacing=18, row_spacing=8)
+        perf_grid.set_column_homogeneous(True)
+        fields = (
+            ("fps", "Actual FPS"),
+            ("resolution", "Resolution"),
+            ("codec", "Active codec"),
+            ("bitrate", "Bitrate"),
+            ("latency", "Round-trip / estimate"),
+            ("dropped", "Dropped frames"),
+            ("encoder", "Encoder"),
+            ("hardware", "Hardware acceleration"),
+            ("transport", "Connection method"),
+            ("packet_loss", "Packet loss"),
+            ("duration", "Session duration"),
+            ("frames", "Frames received"),
+        )
+        for index, (key, title) in enumerate(fields):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            label = Gtk.Label(label=title, xalign=0)
+            label.add_css_class("display-muted")
+            value = Gtk.Label(label="—", xalign=0)
+            value.add_css_class("display-value")
+            cell.append(label)
+            cell.append(value)
+            perf_grid.attach(cell, index % 2, index // 2, 1, 1)
+            self._display_stat_rows[key] = cell
+            self._display_stat_labels[key] = value
+        perf_card.append(perf_grid)
+        note = Gtk.Label(
+            label="FPS, bitrate, resolution, frames and dropped frames are measured from the live stream. "
+            "Round-trip time is measured from control replies. End-to-end latency is estimated from round-trip time and frame time. "
+            "Packet loss is only shown when the transport reports it.",
+            xalign=0,
+            wrap=True,
+        )
+        note.add_css_class("display-muted")
+        perf_card.append(note)
+        more_box.append(perf_card)
+        more_expander.set_child(more_box)
+        page.append(more_expander)
+
+        self._display_updating = False
+        self._sync_display_widgets()
+        self._refresh_display_page()
+        return self._scroll(page)
+
+    def _display_dropdown(self, grid: Any, column: int, row: int, title: str, options: list[str], selected: str, on_change: Any) -> Any:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        label = Gtk.Label(label=title, xalign=0)
+        label.add_css_class("display-muted")
+        dropdown = Gtk.DropDown.new_from_strings(options)
+        if selected in options:
+            dropdown.set_selected(options.index(selected))
+        dropdown.connect(
+            "notify::selected",
+            lambda widget, _pspec: self._display_dropdown_changed(widget, options, on_change),
+        )
+        box.append(label)
+        box.append(dropdown)
+        grid.attach(box, column, row, 1, 1)
+        return dropdown
+
+    def _display_dropdown_changed(self, widget: Any, options: list[str], on_change: Any) -> None:
+        if getattr(self, "_display_updating", False):
+            return
+        index = widget.get_selected()
+        if 0 <= index < len(options):
+            on_change(options[index])
+
+    def _display_switch(self, grid: Any, column: int, row: int, title: str, subtitle: str, active: bool, on_change: Any) -> Any:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text.set_hexpand(True)
+        label = Gtk.Label(label=title, xalign=0)
+        detail = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+        detail.add_css_class("display-muted")
+        text.append(label)
+        text.append(detail)
+        switch = Gtk.Switch()
+        switch.set_active(bool(active))
+        switch.set_valign(Gtk.Align.CENTER)
+        switch.connect("notify::active", lambda widget, _pspec: None if getattr(self, "_display_updating", False) else on_change(widget.get_active()))
+        box.append(text)
+        box.append(switch)
+        grid.attach(box, column, row, 1, 1)
+        return switch
+
+    def _on_display_device_selected(self, widget: Any, _pspec: Any, names: list[str], ids_by_name: dict[str, str]) -> None:
+        index = widget.get_selected()
+        if 0 <= index < len(names):
+            self._display_selected_device = ids_by_name.get(names[index], "")
+            self._refresh_display_page()
+
+    def _display_set_mode(self, mode: str) -> None:
+        if self.model.link_display.session.state not in {"idle", "error"}:
+            self._display_set_footer("Disconnect the current session before you change the mode.")
+            return
+        self._apply_display_prefs(mode=mode)
+
+    def _on_display_profile(self, value: str) -> None:
+        from dataclasses import replace
+
+        prefs = self.model.link_display.prefs
+        updated = replace(prefs, profile=value)
+        from linktolinux.services.link_display import PROFILES as QUALITY
+
+        if value in QUALITY:
+            profile = QUALITY[value]
+            updated = replace(updated, width=profile.width, height=profile.height, fps=profile.fps, bitrate_mbps=profile.bitrate_mbps)
+        self._save_display_prefs(updated)
+
+    def _on_display_resolution(self, value: str) -> None:
+        from dataclasses import replace
+
+        if value == "Custom":
+            self._apply_display_prefs(profile="Custom")
+            return
+        try:
+            width_text, height_text = value.split(" x ")
+            width, height = int(width_text), int(height_text)
+        except ValueError:
+            return
+        self._save_display_prefs(replace(self.model.link_display.prefs, profile="Custom", width=width, height=height))
+
+    def _on_display_transport(self, value: str) -> None:
+        transport = {"Automatic": "auto", "Wi-Fi": "wifi", "USB": "usb"}.get(value, "auto")
+        self._apply_display_prefs(transport=transport)
+        if transport == "usb":
+            host = self.model.pairing_server._usb_display_host()
+            if host:
+                self._display_footer(
+                    f"USB link ready at {host}. Video uses the cable in fast mode (up to 60 fps, higher bitrate)."
+                )
+            else:
+                self._display_footer(
+                    "No USB tether link found. Connect the cable and turn on USB tethering on the phone."
+                )
+        elif transport == "auto":
+            if self.model.pairing_server._usb_display_host():
+                self._display_footer("Automatic will use the USB cable for video when it is available.")
+            else:
+                self._display_footer("Automatic will use Wi-Fi or Ethernet.")
+
+    def _on_display_latency(self, value: str) -> None:
+        self._apply_display_prefs(latency={"Low latency": "low", "Balanced": "balanced", "Smooth": "smooth"}.get(value, "balanced"))
+
+    def _on_display_side(self, value: str) -> None:
+        self._apply_display_prefs(side={"Right of desktop": "right", "Left of desktop": "left", "Above desktop": "top", "Below desktop": "bottom"}.get(value, "right"))
+
+    def _apply_display_prefs(self, **changes: Any) -> None:
+        from dataclasses import replace
+
+        self._save_display_prefs(replace(self.model.link_display.prefs, **changes))
+
+    def _save_display_prefs(self, prefs: Any) -> None:
+        if getattr(self, "_display_updating", False):
+            return
+        saved = self.model.set_link_display(prefs)
+        self._sync_display_widgets()
+        self._refresh_display_page()
+
+    def _sync_display_widgets(self) -> None:
+        from linktolinux.services.link_display import MODES, PROFILES
+
+        preferences = self.model.link_display.prefs
+        self._display_updating = True
+        try:
+            for mode, button in getattr(self, "_display_mode_buttons", {}).items():
+                if mode == preferences.mode:
+                    button.add_css_class("display-tile-active")
+                else:
+                    button.remove_css_class("display-tile-active")
+            if getattr(self, "_display_preview", None) is not None:
+                self._display_preview.queue_draw()
+            if getattr(self, "_display_mode_hint", None) is not None:
+                hints = {
+                    "extend": "Adds a real second screen beside your monitor.",
+                    "mirror_linux": "Shows this computer on your phone.",
+                    "mirror_android": "Shows your phone in a window on this computer.",
+                    "remote_desktop": "Use this computer from your phone.",
+                }
+                self._display_mode_hint.set_text(hints.get(preferences.mode, ""))
+            controls = getattr(self, "_display_controls", {})
+            if "profile" in controls:
+                profile_names = list(PROFILES)
+                index = profile_names.index(preferences.profile) if preferences.profile in profile_names else -1
+                controls["profile"].set_selected(index if index >= 0 else 0)
+            if "resolution" in controls:
+                resolutions = ["854 x 480", "1280 x 720", "1920 x 1080", "2560 x 1440", "Custom"]
+                current = f"{preferences.width} x {preferences.height}"
+                controls["resolution"].set_selected(resolutions.index(current) if current in resolutions else len(resolutions) - 1)
+            if "fps" in controls:
+                fps_options = ["15", "24", "30", "60"]
+                controls["fps"].set_selected(fps_options.index(str(preferences.fps)) if str(preferences.fps) in fps_options else 2)
+            if "transport" in controls:
+                transport_options = ["Automatic", "Wi-Fi", "USB"]
+                desired = {"auto": "Automatic", "wifi": "Wi-Fi", "usb": "USB"}.get(preferences.transport, "Automatic")
+                controls["transport"].set_selected(transport_options.index(desired))
+            for key, value in (("audio", preferences.audio), ("touch", preferences.touch), ("hardware", preferences.hardware), ("recovery", preferences.auto_recover), ("primary", preferences.primary)):
+                if key in controls:
+                    controls[key].set_active(bool(value))
+            if "bitrate" in controls:
+                controls["bitrate"].set_value(preferences.bitrate_mbps)
+            if "scale" in controls:
+                scale_options = ["100%", "125%", "150%", "175%", "200%"]
+                desired_scale = f"{int(round(preferences.scale))}%"
+                controls["scale"].set_selected(scale_options.index(desired_scale) if desired_scale in scale_options else 0)
+            if "latency" in controls:
+                latency_options = ["Low latency", "Balanced", "Smooth"]
+                desired_latency = {"low": "Low latency", "balanced": "Balanced", "smooth": "Smooth"}.get(preferences.latency, "Balanced")
+                controls["latency"].set_selected(latency_options.index(desired_latency))
+            if "input_mode" in controls:
+                controls["input_mode"].set_selected(1 if preferences.input_mode == "trackpad" else 0)
+            if "sensitivity" in controls:
+                controls["sensitivity"].set_value(preferences.sensitivity)
+            if "orientation" in controls:
+                controls["orientation"].set_selected(1 if preferences.orientation == "portrait" else 0)
+            if "side" in controls:
+                side_options = ["Right of desktop", "Left of desktop", "Above desktop", "Below desktop"]
+                desired_side = {"right": "Right of desktop", "left": "Left of desktop", "top": "Above desktop", "bottom": "Below desktop"}.get(preferences.side, "Right of desktop")
+                controls["side"].set_selected(side_options.index(desired_side))
+            if "codec" in controls:
+                controls["codec"].set_selected(1 if preferences.codec == "auto" else 0)
+        finally:
+            self._display_updating = False
+
+    def _arrange_display(self, **changes: Any) -> None:
+        from dataclasses import replace
+
+        preferences = self.model.link_display.prefs
+        if self._display_saved_prefs is None:
+            self._display_saved_prefs = preferences
+        self._apply_display_prefs(**changes)
+        if self._display_revert_button is not None:
+            self._display_revert_button.set_sensitive(True)
+        self._display_set_footer("Arrangement changed. Press Apply arrangement to keep it.")
+
+    def _apply_display_arrangement(self) -> None:
+        from linktolinux.services.virtual_display import DisplayConfig, get_virtual_display_manager
+
+        preferences = self.model.link_display.prefs
+        manager = get_virtual_display_manager()
+        if manager.active:
+            manager.stop()
+        config = DisplayConfig(
+            width=preferences.width,
+            height=preferences.height,
+            refresh_rate=preferences.fps,
+            scale=preferences.scale / 100.0,
+            side=preferences.side,
+            orientation=preferences.orientation,
+            primary=preferences.primary,
+            profile=preferences.profile,
+        )
+        result = manager.start(preferences.side, config)
+        self._display_saved_prefs = preferences
+        if self._display_revert_button is not None:
+            self._display_revert_button.set_sensitive(True)
+        if self._display_apply_source:
+            GLib.source_remove(self._display_apply_source)
+            self._display_apply_source = 0
+        if not result.ok:
+            self.model.link_display.set_state("error", f"The arrangement could not be applied. {result.message}", result.message)
+            self._display_set_footer(f"The arrangement could not be applied. {result.message}")
+            return
+
+        def timeout() -> bool:
+            self._display_apply_source = 0
+            self._revert_display_arrangement(automatic=True)
+            return False
+
+        self._display_apply_source = GLib.timeout_add_seconds(10, timeout)
+        self._display_set_footer(f"{result.message} Press Disconnect to remove it, or wait 10 seconds to revert.")
+
+    def _revert_display_arrangement(self, automatic: bool = False) -> None:
+        from linktolinux.services.virtual_display import get_virtual_display_manager
+
+        if self._display_apply_source:
+            GLib.source_remove(self._display_apply_source)
+            self._display_apply_source = 0
+        saved = self._display_saved_prefs
+        if saved is not None:
+            self._save_display_prefs(saved)
+        self._display_saved_prefs = None
+        if self._display_revert_button is not None:
+            self._display_revert_button.set_sensitive(False)
+        manager = get_virtual_display_manager()
+        if manager.active:
+            manager.stop()
+        self._display_set_footer("Reverted the arrangement." if not automatic else "Reverted the arrangement after 10 seconds.")
+
+    def _display_set_footer(self, message: str) -> None:
+        if getattr(self, "_display_status", None) is not None:
+            self._display_status.set_text(message)
+        if getattr(self, "_display_session_label", None) is not None:
+            self._display_session_label.set_text(message)
+        if self.model.link_display.session.state in {"idle", "error"}:
+            self.model.link_display.set_state(
+                "error" if self.model.link_display.session.state == "error" else "idle",
+                message,
+            )
+
+    def _draw_display_preview(self, area: Any, cr: Any, width: int, height: int) -> None:
+        prefs = self.model.link_display.prefs
+        red, green, blue = 0.55, 0.60, 0.70
+        if area is not None and hasattr(area, "get_color"):
+            try:
+                color = area.get_color()
+                red, green, blue = color.red, color.green, color.blue
+            except Exception:
+                pass
+        cr.set_source_rgba(red, green, blue, 0.04)
+        cr.paint()
+        desktop_w, desktop_h = 170, 104
+        phone_w, phone_h = (60, 104) if prefs.orientation == "portrait" else (104, 64)
+        margin = 26
+        if prefs.mode == "mirror_android":
+            dx, dy = margin, (height - desktop_h) / 2
+            px, py = dx + desktop_w + 34, (height - phone_h) / 2
+        else:
+            dx, dy = (width - desktop_w) / 2, (height - desktop_h) / 2
+            gap = 18
+            if prefs.side == "left":
+                px, py = dx - gap - phone_w, dy + (desktop_h - phone_h) / 2
+            elif prefs.side == "top":
+                px, py = dx + (desktop_w - phone_w) / 2, dy - gap - phone_h
+            elif prefs.side == "bottom":
+                px, py = dx + (desktop_w - phone_w) / 2, dy + desktop_h + gap
+            else:
+                px, py = dx + desktop_w + gap, dy + (desktop_h - phone_h) / 2
+            px = max(8, min(width - phone_w - 8, px))
+            py = max(8, min(height - phone_h - 8, py))
+
+        # Desktop monitor
+        cr.set_source_rgba(red, green, blue, 0.10)
+        cr.rectangle(dx, dy, desktop_w, desktop_h)
+        cr.fill_preserve()
+        cr.set_source_rgba(red, green, blue, 0.45)
+        cr.set_line_width(2)
+        cr.stroke()
+        cr.set_source_rgba(red, green, blue, 0.18)
+        cr.rectangle(dx + 10, dy + 12, desktop_w - 20, 10)
+        cr.fill()
+        cr.rectangle(dx + 10, dy + 30, desktop_w * 0.52, 10)
+        cr.fill()
+        cr.rectangle(dx + 10, dy + 48, desktop_w * 0.70, 10)
+        cr.fill()
+        cr.set_source_rgba(red, green, blue, 0.85)
+        cr.set_font_size(12)
+        cr.move_to(dx + 10, dy + desktop_h - 12)
+        cr.show_text("Linux desktop")
+
+        # Phone / second screen
+        highlighted = prefs.mode in {"extend", "mirror_android", "remote_desktop"}
+        if highlighted:
+            cr.set_source_rgba(0.22, 0.48, 0.88, 0.82)
+        else:
+            cr.set_source_rgba(red, green, blue, 0.16)
+        cr.rectangle(px, py, phone_w, phone_h)
+        cr.fill_preserve()
+        if highlighted:
+            cr.set_source_rgba(0.58, 0.76, 1.0, 0.95)
+        else:
+            cr.set_source_rgba(red, green, blue, 0.60)
+        cr.set_line_width(2)
+        cr.stroke()
+        if highlighted:
+            cr.set_source_rgb(0.96, 0.98, 1.0)
+        else:
+            cr.set_source_rgba(red, green, blue, 0.90)
+        cr.set_font_size(11)
+        label = {
+            "extend": "Second screen",
+            "mirror_linux": "Linux → phone",
+            "mirror_android": "Phone window",
+            "remote_desktop": "Remote desktop",
+        }.get(prefs.mode, "Phone")
+        cr.move_to(px + 6, py + phone_h - 8)
+        cr.show_text(label)
+
+        # Connection line
+        cr.set_source_rgba(red, green, blue, 0.35)
+        cr.set_line_width(1.5)
+        cr.set_dash([4.0, 4.0])
+        cr.move_to(dx + desktop_w / 2, dy + desktop_h / 2)
+        cr.line_to(px + phone_w / 2, py + phone_h / 2)
+        cr.stroke()
+        cr.set_dash([])
+
+        cr.set_source_rgba(red, green, blue, 0.85)
+        cr.set_font_size(12)
+        cr.move_to(14, 20)
+        cr.show_text(
+            f"{prefs.mode.replace('_', ' ').title()} · {prefs.width}x{prefs.height}@{prefs.fps} · {prefs.profile}"
+        )
+
+    def _toggle_display_overlay(self, widget: Any, _pspec: Any) -> None:
+        visible = bool(widget.get_active())
+        for row in getattr(self, "_display_stat_rows", {}).values():
+            row.set_visible(visible)
+
+    def _display_connect(self) -> None:
+        mode = self.model.link_display.prefs.mode
+        if mode == "extend":
+            self._extend_to_phone()
+        elif mode == "mirror_linux":
+            self._request_desktop_on_phone()
+        elif mode == "mirror_android":
+            self._request_phone_screen_share()
+        elif mode == "remote_desktop":
+            self._display_connect_remote()
+
+    def _display_connect_remote(self) -> None:
+        if not self.model.pairing_server.session_connected:
+            self.model.link_display.fail("Connect a phone first.")
+            self._display_set_footer("Connect a phone first.")
+            return
+        preferences = self.model.link_display.begin("remote_desktop")
+        if preferences.input_mode == "trackpad":
+            self.model.pairing_server.request_desktop_control()
+            self.model.link_display.set_state(
+                "connected",
+                "Open Remote on the phone to use the trackpad and keyboard. Desktop control was requested.",
+            )
+            self._display_set_footer(
+                "Open Remote on the phone to use the trackpad. Allow desktop control on the phone when asked."
+            )
+        else:
+            self._open_phone_and_share()
+            self.model.link_display.set_state(
+                "connected",
+                "Open Remote on the phone to control this desktop with direct touch.",
+            )
+            self._refresh_display_page()
+
+    def _display_disconnect(self) -> None:
+        from linktolinux.services.virtual_display import get_virtual_display_manager
+
+        self.model.link_display.set_state("disconnecting", "Closing the session…")
+        server = self.model.pairing_server
+        if self._phone_window is not None:
+            self._close_phone_window()
+        current_status = server.latest_status.get("screen_share_active")
+        if server.screen_mirror_active() or server.app_mirror_active() or current_status is True:
+            server.stop_mirror()
+        if self._display_apply_source:
+            GLib.source_remove(self._display_apply_source)
+            self._display_apply_source = 0
+        manager = get_virtual_display_manager()
+        if manager.active:
+            manager.stop()
+        self.model.link_display.end("Session ended.")
+        self._refresh_display_page()
+
+    def _display_toggle_pause(self) -> None:
+        controller = self.model.link_display
+        if controller.session.state not in {"connected", "connecting"}:
+            return
+        if controller.session.paused:
+            controller.set_paused(False)
+            if controller.prefs.mode == "mirror_android":
+                self._display_connect()
+            else:
+                controller.set_state("connected", "Resumed.")
+        else:
+            if controller.prefs.mode == "mirror_android":
+                self.model.pairing_server.stop_mirror()
+                if self._phone_window is not None:
+                    self._close_phone_window()
+            controller.set_paused(True)
+            controller.set_state("paused", "Paused. Press Resume to continue.")
+        self._refresh_display_page()
+
+    def _on_display_share_toggled(self, widget: Any, _pspec: Any) -> None:
+        self.model.set_screen_share_enabled(widget.get_active())
+        if not widget.get_active():
+            self.model.pairing_server.stop_mirror()
+            self._close_phone_window()
+            if self.model.link_display.session.state in {"connected", "connecting", "paused"}:
+                self.model.link_display.end("Screen sharing turned off.")
+        self._refresh_display_page()
+
+    def _refresh_display_page(self) -> bool:
+        if getattr(self, "_display_page_box", None) is None and getattr(self, "_display_status", None) is None:
+            return False
+        controller = self.model.link_display
+        snapshot = controller.snapshot()
+        prefs = snapshot["prefs"]
+        session = snapshot["session"]
+        stats = snapshot["stats"]
+        server = self.model.pairing_server
+        status = server.latest_status
+        connected = server.session_connected
+        if self._display_preview is not None:
+            self._display_preview.queue_draw()
+        if self._display_device_title is not None:
+            if connected:
+                name = str(server.connected_device_name or status.get("device_name") or "Android phone")
+                model = str(status.get("model") or "Android device")
+                self._display_device_title.set_text(name)
+                connection = "Wi-Fi" if status.get("wifi_connected") is True else "local network"
+                if status.get("wifi_enabled") is False and status.get("wifi_connected") is not True:
+                    connection = "USB or Ethernet"
+                detail = f"{model} · Connected over {connection}"
+                battery = status.get("battery_percent")
+                if isinstance(battery, int):
+                    detail += f" · {battery}%" + (" charging" if status.get("charging") else "")
+                self._display_device_detail.set_text(detail)
+            elif self._display_selected_device:
+                name = server.trusted_devices.get(self._display_selected_device, {}).get("name", self._display_selected_device)
+                self._display_device_title.set_text(name)
+                self._display_device_detail.set_text("Not connected. Open Devices to reconnect.")
+            else:
+                self._display_device_title.set_text("No phone paired")
+                self._display_device_detail.set_text("Open Devices to pair an Android phone on this local network.")
+        if self._display_state_label is not None:
+            mode_label = {
+                "extend": "Extend display",
+                "mirror_linux": "Mirror Linux",
+                "mirror_android": "Mirror Android",
+                "remote_desktop": "Remote desktop",
+            }.get(session["mode"], session["mode"])
+            duration = session["duration_seconds"]
+            clock = f"{duration // 60:02d}:{duration % 60:02d}"
+            state = session["state"].replace("_", " ").title()
+            line = f"{state} · {mode_label}"
+            if duration:
+                line += f" · {clock}"
+            if session["paused"]:
+                line += " · Paused"
+            if session["message"]:
+                line += f" — {session['message']}"
+            if session["error"]:
+                line += f" — {session['error']}"
+            self._display_state_label.set_text(line)
+        if self._display_session_label is not None:
+            message = session["message"] or {
+                "idle": "Select a mode and press Connect. Every session starts only after you press Connect.",
+                "error": "The session could not start. Read the message, change a setting if needed, then press Reconnect.",
+            }.get(session["state"], "Starting the session…")
+            self._display_session_label.set_text(message)
+        if self._display_status is not None and not getattr(self, "_display_footer_pinned", False):
+            self._display_status.set_text(session["message"] or session["error"] or "Ready.")
+        if self._display_connect_button is not None:
+            start_labels = {
+                "extend": "Start extend",
+                "mirror_linux": "Start mirror",
+                "mirror_android": "Show phone",
+                "remote_desktop": "Start remote",
+            }
+            if session["state"] == "error":
+                label = "Reconnect"
+            else:
+                label = start_labels.get(self.model.link_display.prefs.mode, "Start")
+            self._display_connect_button.set_label(label)
+            self._display_connect_button.set_sensitive(connected and session["state"] in {"idle", "error"})
+        if self._display_pause_button is not None:
+            self._display_pause_button.set_label("Resume" if session["paused"] else "Pause")
+            self._display_pause_button.set_sensitive(session["state"] in {"connected", "connecting", "paused"})
+        if self._display_disconnect_button is not None:
+            self._display_disconnect_button.set_sensitive(session["state"] not in {"idle"})
+        if self._display_control_row is not None:
+            ready = status.get("control_ready") is True
+            allowed = status.get("control_allowed") is True
+            if not connected:
+                subtitle = "Connect a phone to ask for desktop control."
+            elif ready and allowed:
+                subtitle = "Available. Turn on Control inside the phone window."
+            elif allowed:
+                subtitle = "Enable the Link to Linux accessibility service in Android settings."
+            else:
+                subtitle = "Use Ask phone, then allow desktop control in the notification it posts. It is off by default."
+            child = self._display_control_row.get_first_child()
+            if child is not None:
+                text_col = child.get_next_sibling()
+                if text_col is not None:
+                    detail = text_col.get_last_child()
+                    if detail is not None and hasattr(detail, "set_text"):
+                        detail.set_text(subtitle)
+        labels = getattr(self, "_display_stat_labels", {})
+        if labels:
+            frames = stats["frames"]
+            fps = stats["fps"]
+            labels["fps"].set_text(f"{fps:.1f}" if frames else "—")
+            labels["resolution"].set_text(f"{stats['width']} x {stats['height']}" if stats["width"] else "—")
+            labels["codec"].set_text(stats["codec"] or "—")
+            labels["bitrate"].set_text(
+                f"{stats['bitrate_mbps']:.2f} Mbps" if frames and fps else ("0.00 Mbps" if frames else "—")
+            )
+            rtt = stats["round_trip_ms"]
+            estimated = stats["estimated_latency_ms"]
+            if rtt is not None:
+                labels["latency"].set_text(
+                    f"{rtt:g} ms / ~{estimated:g} ms" if estimated is not None else f"{rtt:g} ms"
+                )
+            else:
+                labels["latency"].set_text("—")
+            labels["dropped"].set_text(str(stats["dropped"]) if frames else "—")
+            labels["encoder"].set_text(str(stats["encoder"]) if frames else "—")
+            labels["hardware"].set_text("Software JPEG" if stats["encoder"] else "—")
+            usb_ready = bool(self.model.pairing_server._usb_display_host())
+            if prefs.transport == "wifi":
+                method = "Wi-Fi"
+            elif prefs.transport == "usb":
+                method = "USB (fast mode)" if usb_ready else "USB (not connected)"
+            elif connected:
+                if usb_ready and prefs.transport == "auto":
+                    method = "USB (fast mode)"
+                else:
+                    method = "Wi-Fi" if status.get("wifi_connected") is True else "Local network"
+            else:
+                method = "—"
+            labels["transport"].set_text(method)
+            labels["packet_loss"].set_text("Not reported by transport")
+            labels["duration"].set_text(f"{duration // 60:02d}:{duration % 60:02d}")
+            labels["frames"].set_text(str(frames) if frames else "—")
+        return False
+
+    def _display_footer(self, message: str) -> None:
+        if self._display_status is not None:
+            self._display_status.set_text(message)
+        if self._display_session_label is not None:
+            self._display_session_label.set_text(message)
+
+    def _request_phone_screen_share(self) -> None:
+        server = self.model.pairing_server
+        controller = self.model.link_display
+        if not server.session_connected:
+            controller.fail("Connect a phone first.")
+            self._display_footer("Connect a phone first.")
+            return
+        if not self.model.settings.screen_share_enabled:
+            controller.fail("Phone screen sharing is off on this desktop.")
+            self._display_footer("Turn on Allow phone screen sharing first.")
+            return
+        controller.begin("mirror_android")
+        if server.request_screen_share():
+            controller.set_state(
+                "connecting",
+                "Asked the phone to share. Accept Android's capture prompt, then choose Single app on Android 14+.",
+            )
+            self._display_footer(
+                "Asked the phone to share. Check the phone notification and accept Android's prompt; "
+                "on Android 14+ pick Single app to keep using the phone."
+            )
+        else:
+            controller.fail("The phone is not connected.")
+        self._refresh_display_page()
+
+    def _request_phone_control(self) -> None:
+        if self._display_status is None:
+            return
+        if not self.model.pairing_server.session_connected:
+            self.model.link_display.fail("Connect a phone first.")
+            self._display_footer("Connect a phone first.")
+            return
+        if self.model.pairing_server.request_desktop_control():
+            self.model.link_display.set_state(
+                "connecting",
+                "Asked the phone to allow desktop control. Open the phone notification and enable the Link to Linux accessibility service.",
+            )
+            self._display_footer(
+                "Asked the phone to allow desktop control. Open the phone notification, turn on "
+                "Allow desktop control, and enable the Link to Linux accessibility service."
+            )
+        else:
+            self.model.link_display.fail("The phone is not connected.")
+            self._display_footer("The phone is not connected.")
+        self._refresh_display_page()
+
+    def _extend_to_phone(self) -> None:
+        """Add a real second monitor, then send only that monitor to the phone."""
+        server = self.model.pairing_server
+        controller = self.model.link_display
+        if not server.session_connected:
+            controller.fail("Connect a phone first.")
+            self._display_footer("Connect a phone first.")
+            self._refresh_display_page()
+            return
+        if not self.model.settings.screen_share_enabled:
+            controller.fail("Screen sharing is off on this desktop.")
+            self._display_footer("Turn on Allow phone screen sharing first.")
+            self._refresh_display_page()
+            return
+        capture = self.model.link_display.capabilities.capture
+        if not str(capture).startswith("ready"):
+            message = self.model.link_display.capabilities.reason or f"Screen capture is not available ({capture})."
+            controller.fail(message)
+            self._display_footer(message)
+            self._refresh_display_page()
+            return
+        from linktolinux.services.virtual_display import DisplayConfig, get_virtual_display_manager
+
+        manager = get_virtual_display_manager()
+        if manager.active:
+            manager.stop()
+            controller.end("Removed the second monitor and restored the screen layout.")
+            self._display_footer("Removed the second monitor and restored the screen layout.")
+            self._refresh_display_page()
+            return
+        prefs = controller.begin("extend")
+        self._display_footer("Trying to add a second monitor…")
+        self._refresh_display_page()
+
+        def work() -> None:
+            config = DisplayConfig(
+                width=prefs.width,
+                height=prefs.height,
+                refresh_rate=prefs.fps,
+                scale=prefs.scale / 100.0,
+                side=prefs.side,
+                orientation=prefs.orientation,
+                primary=prefs.primary,
+                profile=prefs.profile,
+            )
+            result = manager.start(prefs.side, config)
+            wire = prefs.as_configuration()
+            wire["mode"] = "extend"
+            requested = False
+            if result.ok:
+                requested = server.request_desktop_share(wire)
+
+            def apply() -> bool:
+                if not result.ok:
+                    controller.fail(f"This desktop cannot extend to the phone. {result.message}")
+                    self._display_footer(f"This desktop cannot extend to the phone. {result.message}")
+                elif requested:
+                    controller.set_state(
+                        "connecting",
+                        f"{result.message} The phone is opening that monitor full screen.",
+                    )
+                    self._display_footer(
+                        f"{result.message} The phone is opening that monitor full screen."
+                    )
+                else:
+                    controller.fail("The phone is not connected.")
+                    self._display_footer(result.message)
+                self._refresh_display_page()
+                return False
+
+            if GLib is not None:
+                GLib.idle_add(apply)
+            else:
+                apply()
+
+        threading.Thread(target=work, name="linktolinux-extend", daemon=True).start()
+
+    def _cross_control_toggled(self, row: Any, _pspec: Any) -> None:
+        if self._cross_status is None:
+            return
+        if not row.get_active():
+            if self._cross_control is not None:
+                self._cross_control.stop()
+                self._cross_control = None
+            self._cross_status.set_text("Cross Control is off.")
+            return
+        from linktolinux.services.cross_control import CrossControlWatcher
+
+        server = self.model.pairing_server
+        watcher = CrossControlWatcher(
+            send_input=server.send_mirror_input,
+            can_send=server.screen_mirror_active,
+            on_state=self._on_cross_control_state,
+        )
+        ok, message = watcher.start()
+        self._cross_status.set_text(message)
+        if ok:
+            self._cross_control = watcher
+        else:
+            row.set_active(False)
+
+    def _on_cross_control_state(self, _active: bool, message: str) -> None:
+        if self._cross_status is not None and GLib is not None:
+            GLib.idle_add(lambda: self._cross_status.set_text(message) or False)
+
+    def _request_desktop_on_phone(self) -> None:
+        server = self.model.pairing_server
+        controller = self.model.link_display
+        if not server.session_connected:
+            controller.fail("Connect a phone first.")
+            self._display_footer("Connect a phone first.")
+            return
+        prefs = controller.begin("mirror_linux")
+        wire = prefs.as_configuration()
+        wire["mode"] = "mirror_linux"
+        if server.request_desktop_share(wire):
+            controller.set_state(
+                "connecting",
+                "The phone is opening this desktop full screen.",
+            )
+            self._display_footer("The phone is opening this desktop full screen.")
+        else:
+            controller.fail("The phone is not connected.")
+            self._display_footer("The phone is not connected.")
+        self._refresh_display_page()
+
+    def _open_phone_window(self, app_name: str = "") -> None:
+        if self._phone_window is None:
+            self._phone_window = PhoneWindow(
+                self,
+                self.model,
+                on_stop=self._stop_phone_screen,
+            )
+            status = self.model.pairing_server.latest_status
+            self._phone_window.update_phone_state(status)
+        self._phone_window.present(app_name)
+        if not self.model.settings.screen_share_enabled:
+            self._phone_window.set_status(
+                "Screen sharing is turned off on this desktop. Turn on Allow screen sharing in Display or Screen."
+            )
+        elif not self.model.pairing_server.session_connected:
+            self._phone_window.set_status("Connect the phone first.")
+        else:
+            self._phone_window.set_status(
+                "Waiting for the phone screen. On the phone, open More → Display and tap Share screen."
+            )
+
+    def _open_phone_and_share(self) -> None:
+        self._open_phone_window()
+        if self._phone_window is None:
+            return
+        if not self.model.settings.screen_share_enabled:
+            return
+        if self.model.pairing_server.latest_status.get("screen_share_active") is True:
+            return
+        if self.model.pairing_server.request_screen_share():
+            self._phone_window.set_status(
+                "Asked the phone to share. Open the notification on the phone, accept Android's "
+                "capture prompt, and choose Single app on Android 14+ to keep using the phone."
+            )
+
+    def _close_phone_window(self) -> None:
+        if self._phone_window is not None:
+            self._phone_window.window.set_visible(False)
+            self._phone_window.stop()
+
+    def _stop_phone_screen(self) -> None:
+        self.model.pairing_server.stop_mirror()
 
     def _toggle_phone_ring(self, _button: Any) -> None:
         server = self.model.pairing_server
@@ -890,6 +2795,7 @@ class LinkToLinuxWindow:
     def _feature_summary(self) -> Any:
         group = Adw.PreferencesGroup(title="Features")
         for title, subtitle, target, icon_name in (
+            ("Display", "Extend, mirror and control screens", "display", "video-display-symbolic"),
             ("Files", "Transfer files with explicit access", "files", "folder-symbolic"),
             ("Photos", "Browse authorized phone photos", "photos", "image-x-generic-symbolic"),
             ("Notifications", "Forward selected notifications", "notifications", "preferences-system-notifications-symbolic"),
@@ -909,10 +2815,10 @@ class LinkToLinuxWindow:
         old_source = previous.get("countdown_source", 0)
         if old_source:
             GLib.source_remove(old_source)
-        page, _ = self._page("Devices", "Pair over your local network with a short-lived code.")
+        page, _ = self._page("Devices", "Pair over Wi-Fi, Ethernet, or USB tethering with a short-lived code.")
         form, content = self._card(
             "Pair a phone",
-            "Start pairing to show a QR code, address, and 6-digit code. It expires after three minutes.",
+            "Connect both devices to the same local link, then start pairing. For a cable, enable USB tethering on the phone.",
         )
         qr_image = Gtk.Image()
         qr_image.set_visible(False)
@@ -936,6 +2842,9 @@ class LinkToLinuxWindow:
         content.append(code_label)
         content.append(endpoint_label)
         content.append(fingerprint_label)
+        address_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        address_box.set_visible(False)
+        content.append(address_box)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         start_button = Gtk.Button(label="Start pairing")
@@ -954,6 +2863,7 @@ class LinkToLinuxWindow:
             "endpoint_label": endpoint_label,
             "code_label": code_label,
             "fingerprint_label": fingerprint_label,
+            "address_box": address_box,
             "qr_image": qr_image,
             "result_label": result_label,
             "start_button": start_button,
@@ -965,6 +2875,7 @@ class LinkToLinuxWindow:
             endpoint_label.set_visible(False)
             code_label.set_visible(False)
             fingerprint_label.set_visible(False)
+            address_box.set_visible(False)
             qr_image.clear()
             qr_image.set_visible(False)
             result_label.set_text(message)
@@ -1011,6 +2922,27 @@ class LinkToLinuxWindow:
             start_button.set_sensitive(False)
             stop_button.set_sensitive(True)
 
+        def present_addresses(preferred_host: str = "") -> None:
+            child = address_box.get_first_child()
+            while child is not None:
+                address_box.remove(child)
+                child = address_box.get_first_child()
+            advertisements = self.model.pairing_server.advertisements
+            if not advertisements:
+                return
+            selected = next((item for item in advertisements if item.host == preferred_host), advertisements[0])
+            present_advertisement(selected)
+            if len(advertisements) > 1:
+                for item in advertisements:
+                    names = {"usb": "USB / wired", "ethernet": "Ethernet", "wifi": "Wi-Fi"}
+                    button = Gtk.Button(label=names.get(item.transport, "Local network"))
+                    button.set_tooltip_text(f"{item.interface or 'network'} · {item.host}")
+                    if item.host == selected.host:
+                        button.add_css_class("suggested-action")
+                    button.connect("clicked", lambda _button, advertisement=item: present_addresses(advertisement.host))
+                    address_box.append(button)
+                address_box.set_visible(True)
+
         def update_countdown() -> bool:
             advertisement = self.model.pairing_server.advertisement
             if advertisement is None:
@@ -1045,7 +2977,7 @@ class LinkToLinuxWindow:
             if advertisement is None:
                 result_label.set_text("Could not start pairing.")
                 return
-            present_advertisement(advertisement)
+            present_addresses(advertisement.host)
             begin_countdown()
 
         def stop_pairing(_button: Any) -> None:
@@ -1061,7 +2993,7 @@ class LinkToLinuxWindow:
         stop_button.connect("clicked", stop_pairing)
         current = self.model.pairing_server.advertisement
         if current is not None:
-            present_advertisement(current)
+            present_addresses(current.host)
             begin_countdown()
         page.append(form)
         trusted_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1131,7 +3063,7 @@ class LinkToLinuxWindow:
 
         outgoing, outgoing_content = self._card(
             "Send to phone",
-            "Choose files here. The phone accepts and saves them. Maximum 2 GB per file.",
+            "Choose files here. The phone accepts and saves them. Available storage is the limit.",
         )
         choose_files = Gtk.Button(label="Choose files")
         choose_files.add_css_class("suggested-action")
@@ -1141,7 +3073,7 @@ class LinkToLinuxWindow:
             label=(
                 "Waiting for a phone connection."
                 if not connected
-                else "Ready · maximum 2 GB per file"
+                else "Ready · limited only by available storage"
             ),
             xalign=0,
         )
@@ -1207,6 +3139,46 @@ class LinkToLinuxWindow:
         choose_files.connect("clicked", open_file_picker)
         page.append(outgoing)
 
+        phone_files, phone_content = self._card(
+            "Phone files",
+            "Browse phone photos, music, videos and documents, then save one to this desktop. "
+            "Saved files go to the desktop download folder.",
+        )
+        media_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for media_label, media_kind in (
+            ("Pictures", "image"), ("Music", "audio"), ("Videos", "video"), ("Documents", "documents")
+        ):
+            media_button = Gtk.Button(label=media_label)
+            media_button.set_sensitive(connected)
+            media_button.connect(
+                "clicked", lambda _button, kind=media_kind: self.model.request_phone_files(kind)
+            )
+            media_row.append(media_button)
+        phone_content.append(media_row)
+        phone_status = Gtk.Label(label=self.model.pairing_server.phone_files_message, xalign=0, wrap=True)
+        phone_status.add_css_class("dim-label")
+        phone_content.append(phone_status)
+        for entry in self.model.phone_files[:200]:
+            entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            entry_label = Gtk.Label(
+                label=(
+                    f"{entry.get('folder', '')}{entry.get('name', 'File')} · "
+                    f"{_format_file_size(entry.get('size', 0))}"
+                ),
+                xalign=0,
+            )
+            entry_label.set_hexpand(True)
+            entry_label.set_wrap(True)
+            pull = Gtk.Button(label="Send to desktop")
+            pull.connect(
+                "clicked",
+                lambda _button, media_id=str(entry.get("id", "")): self.model.request_phone_file(media_id),
+            )
+            entry_row.append(entry_label)
+            entry_row.append(pull)
+            phone_content.append(entry_row)
+        page.append(phone_files)
+
         activity = [
             ("received", item) for item in self.model.received_files
         ] + [
@@ -1252,20 +3224,84 @@ class LinkToLinuxWindow:
         return self._scroll(page)
 
     def _photos_page(self) -> Any:
-        page, _ = self._page("Photos", "Browse recent phone photos over the encrypted connection.")
-        load = Gtk.Button(label="Refresh from phone")
+        page, _ = self._page("Photos", "Find and browse phone photos over the encrypted connection.")
+
+        search_card, search_content = self._card(
+            "Find phone photos",
+            "Search filenames or jump to a familiar Android folder. Results stay on your local network.",
+        )
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search = Gtk.SearchEntry(placeholder_text="Search photo names")
+        search.set_hexpand(True)
+        search.set_text(self._photo_query)
+        search_button = Gtk.Button(label="Search")
+        search_button.add_css_class("suggested-action")
+        search_row.append(search)
+        search_row.append(search_button)
+        search_content.append(search_row)
+
+        collection_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        collection_row.set_halign(Gtk.Align.START)
+        for collection, label in (
+            ("recent", "Recent"),
+            ("camera", "Camera"),
+            ("screenshots", "Screenshots"),
+            ("downloads", "Downloads"),
+        ):
+            button = Gtk.Button(label=label)
+            if collection == self._photo_collection:
+                button.add_css_class("suggested-action")
+            button.connect(
+                "clicked",
+                lambda _button, selected=collection: self._request_photo_search(
+                    search.get_text(), selected
+                ),
+            )
+            collection_row.append(button)
+        search_content.append(collection_row)
+        search.connect(
+            "activate",
+            lambda entry: self._request_photo_search(entry.get_text(), self._photo_collection),
+        )
+        search_button.connect(
+            "clicked",
+            lambda _button: self._request_photo_search(search.get_text(), self._photo_collection),
+        )
+        page.append(search_card)
+
+        layout = self.model.settings.photo_layout if self.model.settings.photo_layout in {"grid", "list"} else "grid"
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        load = Gtk.Button(label="Refresh")
         load.set_icon_name("view-refresh-symbolic")
-        load.add_css_class("suggested-action")
-        load.set_halign(Gtk.Align.START)
         load.set_sensitive(self.model.pairing_server.session_connected)
 
         def request_photos(_button: Any) -> None:
-            self.model.enable_photo_auto_load()
-            self.model.pairing_server.request_phone_photos()
-            self._refresh_page("photos")
+            self._request_photo_search(self._photo_query, self._photo_collection)
 
         load.connect("clicked", request_photos)
-        page.append(load)
+        toolbar.append(load)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        toolbar.append(spacer)
+        switcher = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        switcher.add_css_class("linked")
+        grid_button = Gtk.ToggleButton()
+        grid_button.set_icon_name("view-grid-symbolic")
+        grid_button.set_tooltip_text("Grid")
+        list_button = Gtk.ToggleButton()
+        list_button.set_icon_name("view-list-symbolic")
+        list_button.set_tooltip_text("List")
+        list_button.set_group(grid_button)
+        if layout == "grid":
+            grid_button.set_active(True)
+        else:
+            list_button.set_active(True)
+        grid_button.connect("toggled", lambda button: self._set_photo_layout("grid") if button.get_active() else None)
+        list_button.connect("toggled", lambda button: self._set_photo_layout("list") if button.get_active() else None)
+        switcher.append(grid_button)
+        switcher.append(list_button)
+        toolbar.append(switcher)
+        page.append(toolbar)
         status_text = self.model.pairing_server.phone_photos_message
         if not self.model.pairing_server.session_connected and self.model.phone_photos:
             status_text = f"Showing {len(self.model.phone_photos)} previously loaded photos."
@@ -1291,58 +3327,205 @@ class LinkToLinuxWindow:
                     "Refresh and approve photo access on Android if asked.",
                 )
             )
-        for photo in self.model.phone_photos:
-            frame, content = self._card(photo["name"])
-            try:
-                loader = GdkPixbuf.PixbufLoader.new()
-                loader.write(base64.b64decode(photo["thumbnail"], validate=True))
-                loader.close()
-                picture = Gtk.Picture.new_for_pixbuf(loader.get_pixbuf())
-                picture.set_can_shrink(True)
-                picture.set_size_request(240, 180)
-                picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-                content.append(picture)
-            except Exception:
-                content.append(Gtk.Label(label="Thumbnail unavailable", xalign=0))
-            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            view = Gtk.Button(label="View")
-            view.add_css_class("suggested-action")
-            save = Gtk.Button(label="Save")
-
-            def request_photo(mode: str, filename: str, media_id: str = photo["id"]) -> None:
-                self.model.pairing_server.request_phone_photo(media_id, mode)
-                self.model.pairing_server.phone_photos_message = f"Loading {filename}…"
-                self._refresh_page("photos")
-
-            view.connect(
-                "clicked",
-                lambda _button, name=photo["name"], media_id=photo["id"]: request_photo("view", name, media_id),
-            )
-            save.connect(
-                "clicked",
-                lambda _button, name=photo["name"], media_id=photo["id"]: request_photo("save", name, media_id),
-            )
-            actions.append(view)
-            actions.append(save)
-            content.append(actions)
-            page.append(frame)
+        if self.model.phone_photos:
+            page.append(self._phone_photo_collection(self.model.phone_photos, layout))
         photos = [item for item in self.model.received_files if item.get("category") == "photo"]
         if photos:
             section = Gtk.Label(label="Saved on this desktop", xalign=0)
             section.add_css_class("heading")
             page.append(section)
+            page.append(self._saved_photo_collection(photos, layout))
+        return self._scroll(page, maximum_size=1080)
+
+    def _set_photo_layout(self, layout: str) -> None:
+        if layout == self.model.settings.photo_layout:
+            return
+        self.model.set_photo_layout(layout)
+        self._refresh_page("photos")
+
+    def _request_phone_photo(self, mode: str, filename: str, media_id: str) -> None:
+        self.model.pairing_server.request_phone_photo(media_id, mode)
+        self.model.pairing_server.phone_photos_message = f"Loading {filename}…"
+        self._refresh_page("photos")
+
+    def _fit_pixbuf(self, pixbuf: Any, width: int, height: int) -> Any:
+        source_width = max(1, pixbuf.get_width())
+        source_height = max(1, pixbuf.get_height())
+        scale = min(width / source_width, height / source_height, 1.0)
+        if scale >= 1:
+            return pixbuf
+        return pixbuf.scale_simple(
+            max(1, int(source_width * scale)),
+            max(1, int(source_height * scale)),
+            GdkPixbuf.InterpType.BILINEAR,
+        )
+
+    def _thumbnail_picture(self, thumbnail: str, width: int, height: int) -> Any:
+        try:
+            loader = GdkPixbuf.PixbufLoader.new()
+            loader.write(base64.b64decode(thumbnail, validate=True))
+            loader.close()
+            picture = Gtk.Picture.new_for_pixbuf(self._fit_pixbuf(loader.get_pixbuf(), width, height))
+        except Exception:
+            picture = Gtk.Label(label="Thumbnail unavailable")
+            picture.set_size_request(width, height)
+            return picture
+        picture.set_can_shrink(True)
+        picture.set_halign(Gtk.Align.FILL)
+        picture.set_size_request(width, height)
+        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        return picture
+
+    def _phone_photo_actions(self, photo: dict) -> Any:
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        view = Gtk.Button(label="View")
+        view.add_css_class("suggested-action")
+        save = Gtk.Button(label="Save")
+        view.connect(
+            "clicked",
+            lambda _button, name=photo["name"], media_id=photo["id"]: self._request_phone_photo("view", name, media_id),
+        )
+        save.connect(
+            "clicked",
+            lambda _button, name=photo["name"], media_id=photo["id"]: self._request_phone_photo("save", name, media_id),
+        )
+        actions.append(view)
+        actions.append(save)
+        return actions
+
+    def _phone_photo_collection(self, photos: list[dict], layout: str) -> Any:
+        if layout == "list":
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for photo in photos:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.append(self._thumbnail_picture(photo.get("thumbnail", ""), 96, 72))
+                name = Gtk.Label(label=photo["name"], xalign=0)
+                name.set_hexpand(True)
+                name.set_ellipsize(Pango.EllipsizeMode.END)
+                row.append(name)
+                row.append(self._phone_photo_actions(photo))
+                frame = Gtk.Frame()
+                frame.add_css_class("card")
+                frame.set_child(row)
+                row.set_margin_top(8)
+                row.set_margin_bottom(8)
+                row.set_margin_start(8)
+                row.set_margin_end(8)
+                column.append(frame)
+            return column
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(5)
+        flow.set_min_children_per_line(3)
+        flow.set_column_spacing(8)
+        flow.set_row_spacing(8)
+        flow.set_homogeneous(True)
+        flow.set_hexpand(True)
+        for photo in photos:
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            cell.set_margin_top(8)
+            cell.set_margin_bottom(8)
+            cell.set_margin_start(8)
+            cell.set_margin_end(8)
+            picture = self._thumbnail_picture(photo.get("thumbnail", ""), 160, 150)
+            picture.set_hexpand(True)
+            click = Gtk.GestureClick.new()
+            click.connect(
+                "released",
+                lambda *_args, name=photo["name"], media_id=photo["id"]: self._request_phone_photo("view", name, media_id),
+            )
+            picture.add_controller(click)
+            cell.append(picture)
+            name = Gtk.Label(label=photo["name"], xalign=0)
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            name.set_max_width_chars(18)
+            cell.append(name)
+            cell.append(self._phone_photo_actions(photo))
+            frame = Gtk.Frame()
+            frame.add_css_class("card")
+            frame.set_child(cell)
+            flow.append(frame)
+        return flow
+
+    def _saved_photo_collection(self, photos: list[dict], layout: str) -> Any:
+        if layout == "list":
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for item in photos:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                try:
+                    picture = Gtk.Picture.new_for_filename(item["path"])
+                    picture.set_can_shrink(True)
+                    picture.set_size_request(96, 72)
+                    picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+                    row.append(picture)
+                except Exception:
+                    pass
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                text.set_hexpand(True)
+                name = Gtk.Label(label=item["filename"], xalign=0)
+                name.set_ellipsize(Pango.EllipsizeMode.END)
+                text.append(name)
+                source = Gtk.Label(label=f"From {item.get('device_name', 'Android phone')}", xalign=0)
+                source.add_css_class("dim-label")
+                text.append(source)
+                row.append(text)
+                frame = Gtk.Frame()
+                frame.add_css_class("card")
+                row.set_margin_top(8)
+                row.set_margin_bottom(8)
+                row.set_margin_start(8)
+                row.set_margin_end(8)
+                frame.set_child(row)
+                column.append(frame)
+            return column
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(5)
+        flow.set_min_children_per_line(3)
+        flow.set_column_spacing(8)
+        flow.set_row_spacing(8)
+        flow.set_homogeneous(True)
+        flow.set_hexpand(True)
         for item in photos:
-            frame, content = self._card(item["filename"], f"From {item.get('device_name', 'Android phone')}")
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            cell.set_margin_top(8)
+            cell.set_margin_bottom(8)
+            cell.set_margin_start(8)
+            cell.set_margin_end(8)
             try:
-                picture = Gtk.Picture.new_for_filename(item["path"])
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(item["path"])
+                picture = Gtk.Picture.new_for_pixbuf(self._fit_pixbuf(pixbuf, 160, 150))
                 picture.set_can_shrink(True)
-                picture.set_size_request(240, 160)
+                picture.set_hexpand(True)
+                picture.set_halign(Gtk.Align.FILL)
+                picture.set_size_request(160, 150)
                 picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-                content.append(picture)
+                cell.append(picture)
             except Exception:
-                pass
-            page.append(frame)
-        return self._scroll(page)
+                cell.append(Gtk.Label(label="Photo unavailable"))
+            name = Gtk.Label(label=item["filename"], xalign=0)
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            name.set_max_width_chars(18)
+            cell.append(name)
+            frame = Gtk.Frame()
+            frame.add_css_class("card")
+            frame.set_child(cell)
+            flow.append(frame)
+        return flow
+
+    def _request_photo_search(self, query: str, collection: str) -> None:
+        if not self.model.pairing_server.session_connected:
+            self.model.pairing_server.phone_photos_message = "Connect the phone before searching its photos."
+            self._refresh_page("photos")
+            return
+        try:
+            self._photo_query = query.strip()
+            self._photo_collection = collection
+            self.model.enable_photo_auto_load()
+            self.model.pairing_server.request_phone_photos(self._photo_query, self._photo_collection)
+        except ValueError as error:
+            self.model.pairing_server.phone_photos_message = str(error)
+        self._refresh_page("photos")
 
     def _notifications_page(self) -> Any:
         page = Adw.PreferencesPage(title="Notifications")
@@ -1358,7 +3541,106 @@ class LinkToLinuxWindow:
         enabled.connect("notify::active", lambda row, _pspec: self.model.set_notifications_enabled(row.get_active()))
         group.add(enabled)
         page.add(group)
+
+        recent = Adw.PreferencesGroup(
+            title="Recent notifications",
+            description="Reply or dismiss from here. Reply works when the phone app offers a reply action, such as Messages.",
+        )
+        if not self._recent_notifications:
+            recent.add(Adw.ActionRow(
+                title="No notifications yet",
+                subtitle="Forwarded notifications appear here while the phone is connected.",
+            ))
+        for item in self._recent_notifications[:8]:
+            notification_id = str(item.get("id", ""))
+            row = Adw.ActionRow(
+                title=f"{item.get('app_name', 'Phone')}: {item.get('title', 'Notification')}",
+                subtitle=str(item.get("body", ""))[:240],
+            )
+            entry = Gtk.Entry(placeholder_text="Reply text")
+            entry.set_width_chars(16)
+            send = Gtk.Button(label="Reply")
+            send.add_css_class("flat")
+            send.connect(
+                "clicked",
+                lambda _button, key=notification_id, field=entry: self._reply_to_notification(key, field),
+            )
+            dismiss = Gtk.Button(label="Dismiss")
+            dismiss.add_css_class("flat")
+            dismiss.connect(
+                "clicked",
+                lambda _button, key=notification_id: self._dismiss_notification(key),
+            )
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            box.append(entry)
+            box.append(send)
+            for action_index, action_title in enumerate(item.get("actions") or []):
+                if not isinstance(action_title, str) or not action_title:
+                    continue
+                action_button = Gtk.Button(label=action_title[:40])
+                action_button.add_css_class("flat")
+                action_button.connect(
+                    "clicked",
+                    lambda _button, key=notification_id, index=action_index: (
+                        self.model.pairing_server.run_notification_action(key, index)
+                    ),
+                )
+                box.append(action_button)
+            box.append(dismiss)
+            row.add_suffix(box)
+            recent.add(row)
+        page.add(recent)
+
+        apps = Adw.PreferencesGroup(
+            title="Apps",
+            description="Turn off noisy phone apps without disabling all notification forwarding.",
+        )
+        app_names = list(dict.fromkeys(
+            self._recent_notification_apps + sorted(self.model.settings.muted_notification_apps)
+        ))
+        if not app_names:
+            empty = Adw.ActionRow(
+                title="No phone apps seen yet",
+                subtitle="Apps appear here after their first forwarded notification.",
+            )
+            empty.add_prefix(Gtk.Image.new_from_icon_name("preferences-system-notifications-symbolic"))
+            apps.add(empty)
+        for app_name in app_names:
+            row = Adw.SwitchRow(
+                title=app_name,
+                subtitle="Notifications shown" if app_name not in self.model.settings.muted_notification_apps else "Muted on this desktop",
+            )
+            row.set_active(app_name not in self.model.settings.muted_notification_apps)
+            row.connect(
+                "notify::active",
+                lambda app_row, _pspec, name=app_name: self._set_notification_app_enabled(
+                    name, app_row.get_active()
+                ),
+            )
+            apps.add(row)
+        page.add(apps)
         return page
+
+    def _set_notification_app_enabled(self, app_name: str, enabled: bool) -> None:
+        self.model.set_notification_app_muted(app_name, not enabled)
+
+    def _reply_to_notification(self, notification_id: str, entry: Any) -> None:
+        text = entry.get_text().strip()
+        if not notification_id or not text:
+            return
+        if self.model.pairing_server.reply_to_notification(notification_id, text):
+            entry.set_text("")
+        else:
+            entry.set_text("Could not send")
+
+    def _dismiss_notification(self, notification_id: str) -> None:
+        if not notification_id:
+            return
+        self.model.pairing_server.dismiss_notification(notification_id)
+        self._recent_notifications = [
+            item for item in self._recent_notifications if str(item.get("id", "")) != notification_id
+        ]
+        self._refresh_page("notifications")
 
     def _clipboard_page(self) -> Any:
         page = Adw.PreferencesPage(title="Clipboard")
@@ -1394,7 +3676,10 @@ class LinkToLinuxWindow:
         self._update_home_status()
 
     def _screen_page(self) -> Any:
-        page, _heading = self._page("Screen", "Show the paired phone on this desktop. Sharing stays off until you allow it.")
+        page, _heading = self._page(
+            "Screen",
+            "Show the paired phone in a movable desktop window with audio and optional control.",
+        )
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         label = Gtk.Label(label="Allow the paired phone to share its screen", xalign=0)
         label.set_hexpand(True)
@@ -1402,33 +3687,61 @@ class LinkToLinuxWindow:
         switch = Gtk.Switch()
         switch.set_active(self.model.settings.screen_share_enabled)
         switch.set_valign(Gtk.Align.CENTER)
+
         def toggled(widget: Any, _pspec: Any) -> None:
             self.model.set_screen_share_enabled(widget.get_active())
-            if not widget.get_active() and self._mirror_status is not None:
-                self._mirror_status.set_text("Screen sharing is off.")
+            if not widget.get_active():
+                self._close_phone_window()
+            if self._screen_status is not None:
+                self._screen_status.set_text(
+                    "Screen sharing is off." if not widget.get_active() else "Screen sharing is allowed. Ask the phone to share."
+                )
 
         switch.connect("notify::active", toggled)
+        self._screen_switch = switch
         row.append(label)
         row.append(switch)
         page.append(row)
-        status = Gtk.Label(label="Waiting for the phone.", xalign=0)
+
+        open_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        open_label = Gtk.Label(
+            label="The phone window is a separate, resizable window. Click or tap it to touch the phone, scroll with the mouse wheel, and type to enter text.",
+            xalign=0,
+        )
+        open_label.set_hexpand(True)
+        open_label.set_wrap(True)
+        open_button = Gtk.Button(label="Open phone window")
+        open_button.connect("clicked", lambda _button: self._open_phone_and_share())
+        open_row.append(open_label)
+        open_row.append(open_button)
+        page.append(open_row)
+
+        status = Gtk.Label(label=self._screen_status_text(), xalign=0)
         status.add_css_class("dim-label")
         status.set_wrap(True)
-        self._mirror_status = status
+        self._screen_status = status
         page.append(status)
-        picture = Gtk.Picture()
-        picture.set_can_shrink(True)
-        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-        picture.set_size_request(-1, 420)
-        self._mirror_picture = picture
-        frame = Gtk.Frame()
-        frame.set_child(picture)
-        page.append(frame)
+
+        request = Gtk.Button(label="Ask the phone to share its screen")
+        request.connect("clicked", lambda _button: self._request_phone_screen_share())
+        page.append(request)
         return page
+
+    def _screen_status_text(self) -> str:
+        if not self.model.settings.screen_share_enabled:
+            return "Screen sharing is off. Turn it on, then start sharing from the phone."
+        if not self.model.pairing_server.session_connected:
+            return "Screen sharing is allowed. Connect the phone, then start sharing from its Screen page."
+        if self.model.pairing_server.latest_status.get("screen_share_active"):
+            return "The phone is sharing its screen."
+        return "Screen sharing is allowed. Start sharing from the phone's Screen page, or use Ask on the Display page."
 
     def _on_mirror_frame(self, jpeg: bytes) -> None:
         with self._mirror_lock:
             queued = self._mirror_pending is not None
+            if queued:
+                self.model.link_display.mark_dropped()
+            self.model.link_display.mark_frame(len(jpeg))
             self._mirror_pending = jpeg
         if not queued:
             GLib.idle_add(self._show_mirror_frame)
@@ -1437,21 +3750,67 @@ class LinkToLinuxWindow:
         with self._mirror_lock:
             jpeg = self._mirror_pending
             self._mirror_pending = None
-        picture = self._mirror_picture
-        if jpeg is None or picture is None or GdkPixbuf is None or Gdk is None:
+        if jpeg is None:
             return False
-        try:
-            loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
-            loader.write(jpeg)
-            loader.close()
-            pixbuf = loader.get_pixbuf()
-            if pixbuf is not None:
-                picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
-            if self._mirror_status is not None:
-                self._mirror_status.set_text("Receiving the phone screen.")
-        except Exception:
-            if self._mirror_status is not None:
-                self._mirror_status.set_text("The latest screen frame could not be shown.")
+        if self._phone_window is None or not self._phone_window.window.get_visible():
+            # The phone started sharing on its own: surface the window.
+            self._open_phone_window()
+        self._phone_window.set_frame(jpeg)
+        # Do not rewrite the status for every frame: it would immediately erase
+        # touch and control messages coming back from the phone.
+        if not self._mirror_frames_received:
+            self._mirror_frames_received = True
+            self._phone_window.set_status("Receiving the phone screen.")
+        if self._screen_status is not None:
+            self._screen_status.set_text("The phone is sharing its screen.")
+        return False
+
+    def _on_mirror_rgb_frame(self, frame: bytes, width: int, height: int) -> None:
+        with self._mirror_lock:
+            queued = self._mirror_rgb_pending is not None
+            if queued:
+                self.model.link_display.mark_dropped()
+            self.model.link_display.mark_frame(len(frame), width, height)
+            self._mirror_rgb_pending = (frame, width, height)
+        if not queued:
+            GLib.idle_add(self._show_mirror_rgb_frame)
+
+    def _show_mirror_rgb_frame(self) -> bool:
+        with self._mirror_lock:
+            pending = self._mirror_rgb_pending
+            self._mirror_rgb_pending = None
+        if pending is None:
+            return False
+        if self._phone_window is None or not self._phone_window.window.get_visible():
+            self._open_phone_window()
+        if self._phone_window is not None:
+            self._phone_window.set_rgb_frame(*pending)
+            if not self._mirror_frames_received:
+                self._mirror_frames_received = True
+                self._phone_window.set_status("Receiving the phone screen.")
+        if self._screen_status is not None:
+            self._screen_status.set_text("The phone is sharing its screen.")
+        return False
+
+    def _on_mirror_audio(self, payload: bytes) -> None:
+        window = self._phone_window
+        if window is not None:
+            GLib.idle_add(self._feed_audio, window, payload)
+
+    def _feed_audio(self, window: PhoneWindow, payload: bytes) -> bool:
+        window.feed_audio(payload)
+        return False
+
+    def _on_mirror_event(self, event: dict) -> None:
+        self.model.link_display.mark_event(event)
+        message = event.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return
+        GLib.idle_add(self._show_mirror_event, message[:240])
+
+    def _show_mirror_event(self, message: str) -> bool:
+        if self._phone_window is not None:
+            self._phone_window.set_status(message)
         return False
 
     def _remote_input_page(self) -> Any:
@@ -1496,12 +3855,60 @@ class LinkToLinuxWindow:
         downloads.add(location)
         page.add(downloads)
 
+        sharing = Adw.PreferencesGroup(
+            title="Share with the phone",
+            description="The phone can browse this folder from its Files page and pull a file it picks over the encrypted connection.",
+        )
+        shared = Adw.ActionRow(
+            title="Shared folder",
+            subtitle=self.model.settings.shared_folder or "No folder shared",
+        )
+        choose_shared = Gtk.Button(label="Choose")
+        choose_shared.set_valign(Gtk.Align.CENTER)
+        choose_shared.connect("clicked", lambda _button: self._choose_shared_folder(shared))
+        shared.add_suffix(choose_shared)
+        if self.model.settings.shared_folder:
+            clear_shared = Gtk.Button(label="Stop sharing")
+            clear_shared.add_css_class("flat")
+            clear_shared.set_valign(Gtk.Align.CENTER)
+            clear_shared.connect(
+                "clicked",
+                lambda _button: (
+                    self.model.set_shared_folder(""),
+                    shared.set_subtitle("No folder shared"),
+                ),
+            )
+            shared.add_suffix(clear_shared)
+        sharing.add(shared)
+        page.add(sharing)
+
         privacy = Adw.PreferencesGroup(title="Privacy")
         privacy.add(Adw.ActionRow(title="Trusted devices", subtitle="Explicit local pairing required"))
         privacy.add(Adw.ActionRow(title="Network", subtitle="Sessions stay on the local network"))
         privacy.add(Adw.ActionRow(title="Credentials", subtitle="Platform keyring integration not configured"))
         page.add(privacy)
         return page
+
+    def _choose_shared_folder(self, location_row: Any) -> None:
+        dialog = Gtk.FileChooserNative.new(
+            "Choose a folder to share with the phone",
+            self.window,
+            Gtk.FileChooserAction.SELECT_FOLDER,
+            "Share",
+            "Cancel",
+        )
+
+        def on_response(chooser: Any, response: int) -> None:
+            if response == Gtk.ResponseType.ACCEPT:
+                selected = chooser.get_file()
+                if selected is not None and selected.get_path():
+                    self.model.set_shared_folder(selected.get_path())
+                    location_row.set_subtitle(selected.get_path())
+                    self._refresh_page("settings")
+            chooser.destroy()
+
+        dialog.connect("response", on_response)
+        dialog.show()
 
     def _choose_download_folder(self, location_row: Any) -> None:
         dialog = Gtk.FileChooserNative.new(
@@ -1562,6 +3969,7 @@ class LinkToLinuxWindow:
             "devices": self._devices_page,
             "files": self._files_page,
             "photos": self._photos_page,
+            "notifications": self._notifications_page,
             "remote": self._remote_input_page,
         }
         current = self.stack.get_visible_child_name()

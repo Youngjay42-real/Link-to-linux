@@ -9,16 +9,21 @@ import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.media.session.MediaSessionManager
 import android.app.NotificationManager
+import android.app.RemoteInput
+import android.content.Intent
+import android.os.Bundle
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import android.util.Log
 
 class PhoneNotificationListener : NotificationListenerService() {
     private val lastContent = ConcurrentHashMap<String, String>()
+    private val shown = ConcurrentHashMap<String, StatusBarNotification>()
     private var sessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        attach(this)
         val manager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         val component = ComponentName(this, PhoneNotificationListener::class.java)
         val listenerCallback = MediaSessionManager.OnActiveSessionsChangedListener { sessions ->
@@ -54,15 +59,77 @@ class PhoneNotificationListener : NotificationListenerService() {
         val content = "$title|$body"
         if (lastContent.put(key, content) == content) return
 
+        shown[key] = sbn
+        val actions = actionTitles(sbn.notification)
         val session = ActiveLink.session ?: return
-        Thread({ runCatching { session.sendPhoneNotification(appName, title.ifBlank { appName }, body) } }, "linktolinux-notification").apply {
+        Thread({ runCatching { session.sendPhoneNotification(appName, title.ifBlank { appName }, body, key, actions) } }, "linktolinux-notification").apply {
             isDaemon = true
             start()
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        lastContent.remove("${sbn.packageName}:${sbn.id}:${sbn.tag.orEmpty()}")
+        val key = "${sbn.packageName}:${sbn.id}:${sbn.tag.orEmpty()}"
+        lastContent.remove(key)
+        shown.remove(key)
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    private fun replyTo(key: String, text: String): Boolean {
+        val sbn = shown[key] ?: return false
+        val action = sbn.notification.actions
+            ?.firstOrNull { it.remoteInputs?.any { input -> input.resultKey != null } == true }
+            ?: return false
+        val inputs = action.remoteInputs ?: return false
+        val intent = Intent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val results = Bundle()
+        inputs.forEach { input -> results.putCharSequence(input.resultKey, text) }
+        RemoteInput.addResultsToIntent(inputs, intent, results)
+        return runCatching { action.actionIntent.send(this, 0, intent); true }.getOrDefault(false)
+    }
+
+    private fun dismissNotification(key: String): Boolean {
+        val sbn = shown[key] ?: return false
+        return runCatching { cancelNotification(sbn.key); true }.getOrDefault(false)
+    }
+
+    /** Titles of the notification's own buttons, in the order the desktop sees them. */
+    private fun actionTitles(notification: android.app.Notification): List<String> =
+        notification.actions.orEmpty()
+            .filter { !it.title.isNullOrBlank() && it.actionIntent != null }
+            .map { it.title.toString().take(40) }
+            .take(3)
+
+    private fun runAction(key: String, index: Int): Boolean {
+        val sbn = shown[key] ?: return false
+        val action = sbn.notification.actions.orEmpty()
+            .filter { !it.title.isNullOrBlank() && it.actionIntent != null }
+            .getOrNull(index) ?: return false
+        return runCatching { action.actionIntent.send(this, 0, null as Intent?); true }.getOrDefault(false)
+    }
+
+    companion object {
+        @Volatile private var instance: PhoneNotificationListener? = null
+
+        internal fun attach(listener: PhoneNotificationListener) {
+            instance = listener
+        }
+
+        /** Send text back to the remote input action of one forwarded notification. */
+        fun reply(context: Context, key: String, text: String): Boolean =
+            runCatching { instance?.replyTo(key, text) == true }.getOrDefault(false)
+
+        /** Clear one notification on the phone. */
+        fun dismiss(context: Context, key: String): Boolean =
+            runCatching { instance?.dismissNotification(key) == true }.getOrDefault(false)
+
+        /** Press one of the notification's own buttons. */
+        fun runAction(context: Context, key: String, index: Int): Boolean =
+            runCatching { instance?.runAction(key, index) == true }.getOrDefault(false)
     }
 }
 

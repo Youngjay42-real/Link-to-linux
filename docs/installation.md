@@ -7,20 +7,20 @@ For release downloads and the shortest setup instructions, see the project [READ
 Debian or Ubuntu:
 
 ```bash
-sudo apt install ./linktolinux_1.1.3_all.deb
+sudo apt install ./linktolinux_1.3.0_all.deb
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install ./linktolinux-1.1.3-1.noarch.rpm
+sudo dnf install ./linktolinux-1.3.0-1.noarch.rpm
 ```
 
 Arch, Manjaro, EndeavourOS, and other distributions:
 
 ```bash
-tar -xzf LinkToLinux-1.1.3-Linux.tar.gz
-cd LinkToLinux-1.1.3-Linux
+tar -xzf LinkToLinux-1.3.0-Linux.tar.gz
+cd LinkToLinux-1.3.0-Linux
 ./install.sh
 ```
 
@@ -52,7 +52,7 @@ The desktop app checks that the daemon socket is reachable before advertising re
 
 ## Android development
 
-Install Android Studio with Android SDK Platform 35 and open the `android/` directory. Build a debug APK with `./gradlew assembleDebug` from that directory. Release builds require a locally generated signing key and `android/signing.properties`; never commit either file.
+Install Android Studio with Android SDK Platform 35 and open the `android/` directory. Link to Linux builds signed release APKs only: run `./gradlew testReleaseUnitTest assembleRelease` from that directory. A locally generated signing key and `android/signing.properties` are required; never commit either file or build/distribute a debug APK.
 
 ## Linux packages
 

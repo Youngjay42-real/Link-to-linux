@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Link to Linux</string>
+    <string name="phone_control_label">Link to Linux control</string>
+    <string name="phone_control_description">Needed only for the desktop phone window. Lets the paired Linux desktop tap, scroll, and enter text on this phone, and start apps on your behalf. Turn it off at any time; Link to Linux reads no screen content.</string>
 </resources>

@@ -5,25 +5,28 @@ from dataclasses import dataclass, field
 
 @dataclass
 class NotificationFilter:
-    allowed_apps: set[str] = field(default_factory=set)
+    muted_apps: set[str] = field(default_factory=set)
     enabled: bool = False
 
-    def allow_app(self, app_name: str) -> None:
-        if app_name:
-            self.allowed_apps.add(app_name)
+    def set_muted(self, app_name: str, muted: bool) -> None:
+        if not app_name:
+            return
+        if muted:
+            self.muted_apps.add(app_name)
+        else:
+            self.muted_apps.discard(app_name)
 
     def should_sync(self, app_name: str) -> bool:
-        return self.enabled and app_name in self.allowed_apps
+        return self.enabled and app_name not in self.muted_apps
 
 
 class NotificationSyncService:
     def __init__(self) -> None:
         self.filter = NotificationFilter()
 
-    def enable(self, allowed_apps: list[str] | None = None) -> None:
+    def enable(self, muted_apps: list[str] | set[str] | None = None) -> None:
         self.filter.enabled = True
-        for app in allowed_apps or []:
-            self.filter.allow_app(app)
+        self.filter.muted_apps = set(muted_apps or [])
 
     def disable(self) -> None:
         self.filter.enabled = False

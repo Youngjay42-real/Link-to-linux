@@ -16,15 +16,17 @@ Link to Linux is an Android companion and GTK desktop app for sharing selected p
 
 ## Features
 
-- Pair devices on the same local network by scanning a QR code or entering the desktop details.
+- Pair devices over Wi-Fi, Ethernet, or a direct USB-tethered cable by scanning a QR code or entering the desktop details.
 - Reconnect to trusted devices and manage saved devices.
-- Send files up to 2 GB between Android and Linux, with progress and a SHA-256 check, and browse authorized phone photos from the desktop.
-- View phone and desktop status, including battery and storage details.
+- Phone overview with battery, Wi-Fi, cellular, Bluetooth, and storage telemetry.
+- Launch your phone's installed apps from the desktop's Apps launchpad, with search and icons.
+- Link Display shares screens over the paired connection. Extend this Linux desktop onto the phone as an extra monitor on GNOME Wayland, mirror either screen, or control this desktop from the phone. The phone can also open in a movable desktop window, with optional app audio and opt-in control. On Android 14 and newer you can share a single app. KDE Wayland cannot add a virtual monitor. X11 can extend only when a virtual output is already available.
+- Send files of any practical size between Android and Linux, limited by available storage and platform file accounting, with progress and a SHA-256 check. The phone tells you when a laptop file needs to be saved. Browse authorized phone photos from the desktop in a grid or a list, search by filename, and jump to Camera, Screenshots, or Downloads.
 - Control supported Android media sessions from the desktop, including track details and playback controls.
-- Opt in to notification forwarding and text clipboard sharing.
+- Opt in to notification forwarding and text clipboard sharing. Mute individual noisy phone apps on the desktop without turning off all notification forwarding.
 
 Some features require Android permissions and an active connection. Media controls require Android notification access and a media app that exposes an active playback session.
-Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. The keyboard uses the phone's autocorrect and autocomplete, and Enter sends the key and clears the field. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. Screen sharing is in beta: after you turn it on in the desktop Screen page, the phone can show its screen there once Android's capture prompt is accepted. The preview is not final video quality and is not recorded. File transfers on Android show progress, speed, and remaining time, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
+Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. The keyboard uses the phone's autocorrect and autocomplete, and Enter sends the key and clears the field. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. Screen sharing opens a movable, resizable phone window on the desktop once you allow it there and accept Android's capture prompt. On Android 14 and newer, choose **Single app** in that prompt to send only one app and keep using the phone for something else; older versions can only mirror the whole screen. Launching an app from the desktop asks the phone to open it and starts a share so it appears in a window on the desktop; accept Android's prompt, and on Android 14+ choose **Single app** so the phone stays free. App audio can follow the screen when the phone's audio capture and the app allow it. The window is interactive only after you enable the Link to Linux accessibility service in Android settings and turn on **Allow desktop control** in the phone's Display page; tap, swipe, scroll, right-click for Back, and type from there. Android's single-app sharing may not route those gestures, so whole-screen sharing is the reliable choice for control. Android apps keep running on the phone and are shown in this window, not as native Linux windows. Apps launch from the desktop through the paired phone; on Android 10+ a background launch may appear as a tap-to-open notification. File transfers on Android show progress, speed, and remaining time, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
 
 ## Screenshots
 
@@ -43,9 +45,9 @@ Download the current APK and Linux packages from [GitHub Releases](https://githu
 | Platform | Download |
 | --- | --- |
 | Android | [APK](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-Android.apk) |
-| Debian or Ubuntu | [`.deb`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.1.3_all.deb) |
-| Fedora | [`.rpm`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.1.3-1.noarch.rpm) |
-| Arch and other Linux distributions | [Portable archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.1.3-Linux.tar.gz) |
+| Debian or Ubuntu | [`.deb`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.3.0_all.deb) |
+| Fedora | [`.rpm`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.3.0-1.noarch.rpm) |
+| Arch and other Linux distributions | [Portable archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.3.0-Linux.tar.gz) |
 
 To receive notifications for future releases, open the repository on GitHub and select **Watch → Custom → Releases**.
 
@@ -56,20 +58,20 @@ Link to Linux also checks for published stable updates at startup and periodical
 Debian or Ubuntu:
 
 ```bash
-sudo apt install ./linktolinux_1.1.3_all.deb
+sudo apt install ./linktolinux_1.3.0_all.deb
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install ./linktolinux-1.1.3-1.noarch.rpm
+sudo dnf install ./linktolinux-1.3.0-1.noarch.rpm
 ```
 
 Arch, Manjaro, EndeavourOS, and other distributions extract the portable archive and run its installer. The script installs that distro's GTK packages, then adds Link to Linux to the applications menu:
 
 ```bash
-tar -xzf LinkToLinux-1.1.3-Linux.tar.gz
-cd LinkToLinux-1.1.3-Linux
+tar -xzf LinkToLinux-1.3.0-Linux.tar.gz
+cd LinkToLinux-1.3.0-Linux
 ./install.sh
 ```
 
@@ -104,10 +106,10 @@ Install Android Studio and Android SDK Platform 35, then open the `android/` dir
 
 ```bash
 cd android
-./gradlew assembleDebug
+./gradlew testReleaseUnitTest assembleRelease
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+The signed APK is written to `android/app/build/outputs/apk/release/app-release.apk`. Link to Linux does not produce or distribute debug APKs.
 
 To create a signed release build, make a signing key and local configuration. Keep both files private; they are excluded from Git.
 
@@ -127,7 +129,7 @@ The signed APK is written to `android/app/build/outputs/apk/release/app-release.
 
 ## Pairing and permissions
 
-Start pairing on the desktop, then scan its QR code in the Android app. Both devices should be on the same trusted Wi-Fi network. Android permissions are requested by the feature that needs them. Media control and notification forwarding require Link to Linux to be enabled in Android's **Notification access** settings.
+Start pairing on the desktop, select the connection address, then scan its QR code in the Android app. For a wired phone-to-PC link, connect the USB cable and enable **USB tethering** in Android before starting pairing, then choose **USB / wired** on the desktop. You can also use Wi-Fi or Ethernet as long as both devices can reach each other on the same trusted local network. Android permissions are requested by the feature that needs them. Media control and notification forwarding require Link to Linux to be enabled in Android's **Notification access** settings.
 
 ## Project layout
 

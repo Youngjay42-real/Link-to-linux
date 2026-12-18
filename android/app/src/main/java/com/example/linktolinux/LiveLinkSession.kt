@@ -8,6 +8,7 @@ import android.content.Context
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -34,7 +35,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-private const val MAX_TRANSFER_BYTES = 2L * 1024 * 1024 * 1024
 private const val TRANSFER_CHUNK_BYTES = 256 * 1024
 
 internal data class TransferReceipt(
@@ -175,12 +175,27 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         }
     }
 
-    fun sendStatus(context: Context, clipboardEnabled: Boolean, phoneRinging: Boolean, mediaCommandAck: String): JSONObject {
+    fun sendStatus(
+        context: Context,
+        clipboardEnabled: Boolean,
+        phoneRinging: Boolean,
+        mediaCommandAck: String,
+        appLaunchAck: String = "",
+        screenRequestAck: String = "",
+        controlRequestAck: String = "",
+        desktopShareAck: String = "",
+        notificationCommandAck: String = "",
+    ): JSONObject {
         val reply = exchange(readPhoneStatus(context)
             .put("clipboard_enabled", clipboardEnabled)
             .put("phone_ringing", phoneRinging)
             .put("media", PhoneMediaSessions.status(context))
-            .put("media_command_ack", mediaCommandAck))
+            .put("media_command_ack", mediaCommandAck)
+            .put("app_launch_ack", appLaunchAck)
+            .put("screen_request_ack", screenRequestAck)
+            .put("control_request_ack", controlRequestAck)
+            .put("desktop_share_ack", desktopShareAck)
+            .put("notification_command_ack", notificationCommandAck))
         if (reply.optString("kind") != "status.accept") throw java.io.IOException(reply.optString("message", "Status update rejected."))
         reply.optJSONObject("desktop_status")?.let { latestDesktopStatus = DesktopStatus.fromJson(it) }
         if (clipboardEnabled && reply.optBoolean("clipboard_enabled") && reply.has("clipboard_text")) {
@@ -199,14 +214,14 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         offer: DesktopFileOffer,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): TransferReceipt {
-        require(offer.sizeBytes in 0..MAX_TRANSFER_BYTES) { "Files must be 2 GB or smaller." }
+        require(offer.sizeBytes >= 0) { "The desktop reported an invalid file size." }
         var started = false
         try {
             var reply = exchange(JSONObject().put("kind", "file.get.begin").put("transfer_id", offer.transferId))
             if (reply.optString("kind") != "file.get.ready") throw java.io.IOException(reply.optString("message", "Desktop did not accept the transfer."))
             started = true
             val expectedSize = reply.optLong("size_bytes", -1)
-            if (expectedSize != offer.sizeBytes || expectedSize !in 0..MAX_TRANSFER_BYTES) throw java.io.IOException("Desktop file size changed.")
+            if (expectedSize != offer.sizeBytes || expectedSize < 0) throw java.io.IOException("Desktop file size changed.")
             onProgress(0L, expectedSize)
             val output = resolver.openOutputStream(uri, "w") ?: throw java.io.IOException("Could not open the selected save location.")
             val digest = MessageDigest.getInstance("SHA-256")
@@ -256,17 +271,84 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         if (reply.optString("kind") != "clipboard.accept") throw java.io.IOException(reply.optString("message", "Desktop rejected the clipboard update."))
     }
 
+    /** Folder listing from the desktop's shared folder. */
     @Synchronized
-    fun sendPhoneNotification(appName: String, title: String, body: String) {
+    fun listPcFiles(path: String): JSONObject {
+        val reply = exchange(JSONObject().put("kind", "pcfs.list").put("path", path.take(240)))
+        if (reply.optString("kind") != "pcfs.entries") {
+            throw java.io.IOException(reply.optString("message", "Desktop refused the folder request."))
+        }
+        return reply
+    }
+
+    /** Ask the desktop to offer one shared file through the normal transfer. */
+    @Synchronized
+    fun requestPcFile(path: String): String {
+        val reply = exchange(JSONObject().put("kind", "pcfs.get").put("path", path.take(240)))
+        if (reply.optString("kind") != "pcfs.offered") {
+            throw java.io.IOException(reply.optString("message", "Desktop refused the file."))
+        }
+        return reply.optString("name")
+    }
+
+    @Synchronized
+    fun sendPhoneNotification(
+        appName: String,
+        title: String,
+        body: String,
+        id: String = "",
+        actions: List<String> = emptyList(),
+    ) {
         val reply = exchange(JSONObject().put("kind", "notification.sync")
-            .put("app_name", appName.take(120)).put("title", title.take(256)).put("body", body.take(2048)))
+            .put("app_name", appName.take(120)).put("title", title.take(256)).put("body", body.take(2048))
+            .put("id", id.take(200)).put("actions", org.json.JSONArray(actions.take(3).map { it.take(40) })))
         if (reply.optString("kind") != "notification.accept") {
             throw java.io.IOException(reply.optString("message", "Desktop rejected the phone notification."))
         }
     }
 
     @Synchronized
-    fun sendPhonePhotos(context: Context) {
+    fun sendInstalledAppsPage(context: Context, request: JSONObject) {
+        val token = request.optString("id")
+        val offset = request.optInt("offset", 0).coerceIn(0, 240)
+        val limit = request.optInt("limit", 36).coerceIn(1, 40)
+        if (token.isBlank()) return
+        val apps = InstalledApps.catalog(context)
+        if (apps.isEmpty()) {
+            exchange(JSONObject().put("kind", "apps.unavailable")
+                .put("message", "No launchable apps were found on this phone."))
+            return
+        }
+        val slice = apps.drop(offset).take(limit)
+        val rows = org.json.JSONArray()
+        var iconChars = 0
+        for (app in slice) {
+            var icon = ""
+            if (iconChars < 170_000) {
+                val candidate = InstalledApps.iconBase64(context, app.packageName)
+                if (iconChars + candidate.length <= 170_000) {
+                    icon = candidate
+                    iconChars += candidate.length
+                }
+            }
+            rows.put(JSONObject().put("package", app.packageName)
+                .put("label", app.label)
+                .put("icon", icon)
+                .put("system", false))
+        }
+        val reply = exchange(JSONObject().put("kind", "apps.page")
+            .put("page_token", token)
+            .put("offset", offset)
+            .put("total", apps.size)
+            .put("apps", rows))
+        if (reply.optString("kind") != "apps.page.accept") {
+            throw java.io.IOException(reply.optString("message", "Desktop did not accept the app list."))
+        }
+        Log.d("LiveLinkSession", "Sent app page $offset-${offset + slice.size} of ${apps.size}.")
+    }
+
+    @Synchronized
+    fun sendPhonePhotos(context: Context, query: String = "", collection: String = "recent") {
         if (!hasPhonePhotoAccess(context)) {
             exchange(JSONObject().put("kind", "photos.unavailable")
                 .put("message", "Open Link to Linux on Android and allow photo access from the Photos page."))
@@ -275,11 +357,32 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         val rows = org.json.JSONArray()
         var encodedBytes = 0
         val columns = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME, MediaStore.Images.Media.DATE_ADDED)
+        val safeQuery = query.trim().take(80)
+        val safeCollection = collection.takeIf { it in setOf("recent", "camera", "screenshots", "downloads") }
+            ?: "recent"
+        val selections = mutableListOf<String>()
+        val selectionArgs = mutableListOf<String>()
+        if (safeQuery.isNotBlank()) {
+            selections += "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+            selectionArgs += "%$safeQuery%"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val folder = when (safeCollection) {
+                "camera" -> "%DCIM/Camera%"
+                "screenshots" -> "%Screenshots%"
+                "downloads" -> "%Download%"
+                else -> null
+            }
+            if (folder != null) {
+                selections += "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+                selectionArgs += folder
+            }
+        }
         val cursor = context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             columns,
-            null,
-            null,
+            selections.takeIf { it.isNotEmpty() }?.joinToString(" AND "),
+            selectionArgs.takeIf { it.isNotEmpty() }?.toTypedArray(),
             "${MediaStore.Images.Media.DATE_ADDED} DESC",
         ) ?: run {
             exchange(JSONObject().put("kind", "photos.unavailable")
@@ -310,7 +413,8 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
                 }
             }
         }
-        val reply = exchange(JSONObject().put("kind", "photos.page").put("photos", rows))
+        val reply = exchange(JSONObject().put("kind", "photos.page").put("photos", rows)
+            .put("query", safeQuery).put("collection", safeCollection))
         if (reply.optString("kind") != "photos.page.accept") {
             throw java.io.IOException(reply.optString("message", "Desktop could not display phone photos."))
         }
@@ -329,6 +433,86 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         return sendFile(context.contentResolver, uri, if (mode == "view") "preview" else "photo").filename
     }
 
+    /** Lists phone media and documents for the desktop Files page. */
+    @Synchronized
+    fun sendPhoneFiles(context: Context, media: String) {
+        val kind = media.takeIf { it in setOf("image", "video", "audio", "documents") } ?: "image"
+        if (kind != "documents" && !hasPhonePhotoAccess(context)) {
+            exchange(JSONObject().put("kind", "phonefs.unavailable")
+                .put("message", "Allow photo and media access in Link to Linux on Android first."))
+            return
+        }
+        val entries = org.json.JSONArray()
+        try {
+            val projection = mutableListOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.MIME_TYPE,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                projection.add(MediaStore.Files.FileColumns.RELATIVE_PATH)
+            }
+            val mediaType = when (kind) {
+                "video" -> MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                "audio" -> MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+                "image" -> MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+                else -> MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
+            }
+            val documentExtensions = setOf(
+                "pdf", "txt", "md", "rtf", "doc", "docx", "odt", "xls", "xlsx", "ods",
+                "ppt", "pptx", "odp", "csv", "epub", "json", "xml", "log",
+            )
+            val selection = if (kind == "documents")
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} IS NULL"
+            else "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
+            val cursor = context.contentResolver.query(
+                MediaStore.Files.getContentUri("external"),
+                projection.toTypedArray(),
+                selection,
+                arrayOf(mediaType.toString()),
+                "${MediaStore.Files.FileColumns.DATE_ADDED} DESC",
+            )
+            cursor?.use { rows ->
+                val idColumn = rows.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val nameColumn = rows.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val sizeColumn = rows.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
+                val mimeColumn = rows.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+                val pathColumn = rows.getColumnIndex(MediaStore.Files.FileColumns.RELATIVE_PATH)
+                while (rows.moveToNext() && entries.length() < 200) {
+                    val name = rows.getString(nameColumn) ?: continue
+                    val extension = name.substringAfterLast('.', "").lowercase()
+                    if (kind == "documents" && extension !in documentExtensions) continue
+                    entries.put(JSONObject()
+                        .put("id", rows.getLong(idColumn).toString())
+                        .put("name", name.take(120))
+                        .put("size", rows.getLong(sizeColumn))
+                        .put("mime", (rows.getString(mimeColumn) ?: "").take(80))
+                        .put("folder", if (pathColumn >= 0) (rows.getString(pathColumn) ?: "").take(120) else ""))
+                }
+            }
+        } catch (error: SecurityException) {
+            exchange(JSONObject().put("kind", "phonefs.unavailable")
+                .put("message", "Android did not allow document browsing. Use Files on the phone to choose a file, or allow storage access in Android settings."))
+            return
+        }
+        exchange(JSONObject().put("kind", "phonefs.page").put("media", kind).put("entries", entries))
+    }
+
+    /** Sends one listed phone media or document file to the desktop. */
+    @Synchronized
+    fun sendPhoneFile(context: Context, mediaId: String): String {
+        require(mediaId.all(Char::isDigit)) { "Invalid phone file selection." }
+        val uri = ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), mediaId.toLong())
+        if (!hasPhonePhotoAccess(context)) {
+            val readable = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!readable) throw SecurityException("Allow media access in Link to Linux on Android first.")
+        }
+        return sendFile(context.contentResolver, uri, "file").filename
+    }
+
     @Synchronized
     fun setClipboardEnabled(enabled: Boolean) {
         val reply = exchange(JSONObject().put("kind", "clipboard.state").put("enabled", enabled))
@@ -344,9 +528,8 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
     ): TransferReceipt {
         val name = queryName(resolver, uri)
         val size = querySize(resolver, uri)
-        require(size <= if (category == "preview") 32L * 1024 * 1024 else MAX_TRANSFER_BYTES) {
-            if (category == "preview") "This image is too large to preview (32 MB limit). Save it to the desktop instead."
-            else "Files must be 2 GB or smaller."
+        require(category != "preview" || size <= 32L * 1024 * 1024) {
+            "This image is too large to preview (32 MB limit). Save it to the desktop instead."
         }
         val id = UUID.randomUUID().toString()
         val mime = resolver.getType(uri) ?: "application/octet-stream"
@@ -368,10 +551,10 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
                     val count = input.read(buffer)
                     if (count < 0) break
                     if (count == 0) continue
+                    check(total <= Long.MAX_VALUE - count) { "The selected file is too large for Android to count." }
                     total += count
-                    require(total <= if (category == "preview") 32L * 1024 * 1024 else MAX_TRANSFER_BYTES) {
-                        if (category == "preview") "This image is too large to preview (32 MB limit)."
-                        else "Files must be 2 GB or smaller."
+                    require(category != "preview" || total <= 32L * 1024 * 1024) {
+                        "This image is too large to preview (32 MB limit)."
                     }
                     digest.update(buffer, 0, count)
                     val encoded = android.util.Base64.encodeToString(buffer.copyOf(count), android.util.Base64.NO_WRAP)
@@ -400,6 +583,14 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         } catch (error: Throwable) {
             if (started) runCatching { exchange(JSONObject().put("kind", "file.cancel").put("transfer_id", id)) }
             throw error
+        }
+    }
+
+    @Synchronized
+    fun lockDesktop() {
+        val reply = exchange(JSONObject().put("kind", "device.lock"))
+        if (reply.optString("kind") != "device.lock.accept") {
+            throw java.io.IOException(reply.optString("message", "Desktop did not lock."))
         }
     }
 

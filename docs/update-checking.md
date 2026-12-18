@@ -65,8 +65,8 @@ semantic-version parsing; portable Linux users need their distribution's
    `linktolinux-<version>-1.noarch.rpm`, and
    `LinkToLinux-<version>-Linux.tar.gz`.
 4. Create and publish a GitHub Release in
-   `Youngjay42-real/Link-to-linux`, using a stable tag such as `v1.2.0` or
-   `1.2.0`. Upload the assets and publish the release (do not leave it as a
+   `Youngjay42-real/Link-to-linux`, using a stable tag such as `v1.3.0` or
+   `1.3.0`. Upload the assets and publish the release (do not leave it as a
    draft or mark it prerelease).
 
 To run the release builds after updating the two platform versions, build the
@@ -76,7 +76,7 @@ signed Android APK and run the complete bundle script from the project root:
 cd android
 ./gradlew testReleaseUnitTest assembleRelease
 cd ..
-VERSION=1.2.0 ANDROID_APK=android/app/build/outputs/apk/release/app-release.apk \
+VERSION=1.3.0 ANDROID_APK=android/app/build/outputs/apk/release/app-release.apk \
   packaging/build_release_bundle.sh
 ```
 

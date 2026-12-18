@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import socket
 from dataclasses import dataclass
+
+from linktolinux.transports.pairing_server import PAIRING_PORT, local_addresses
 
 
 @dataclass(frozen=True, slots=True)
@@ -9,7 +10,7 @@ class DiscoveryCandidate:
     name: str
     host: str
     port: int = 0
-    transport: str = "wifi"
+    transport: str = "local"
     device_id: str = ""
 
     def as_dict(self) -> dict[str, str | int]:
@@ -24,22 +25,24 @@ class DiscoveryCandidate:
 
 class LocalDiscoveryService:
     def __init__(self, base_host: str | None = None) -> None:
-        if base_host is not None:
-            self.base_host = base_host
-            return
-        try:
-            self.base_host = socket.gethostbyname(socket.gethostname())
-        except OSError:
-            self.base_host = "127.0.0.1"
+        self.base_host = base_host
 
     def discover(self) -> list[DiscoveryCandidate]:
-        local_candidates: list[DiscoveryCandidate] = [
-            DiscoveryCandidate(
+        if self.base_host:
+            return [DiscoveryCandidate(
                 name="Linux Desktop",
                 host=self.base_host,
-                port=443,
-                transport="wifi",
+                port=PAIRING_PORT,
+                transport="local",
+                device_id="linux-desktop",
+            )]
+        return [
+            DiscoveryCandidate(
+                name="Linux Desktop",
+                host=address.host,
+                port=PAIRING_PORT,
+                transport=address.transport,
                 device_id="linux-desktop",
             )
+            for address in local_addresses()
         ]
-        return local_candidates

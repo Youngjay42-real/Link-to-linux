@@ -11,7 +11,8 @@ signing uses the local `linktolinux-release.jks` keystore and `signing.propertie
 file. Both are intentionally ignored by Git. Keep secure backups of both files:
 future APK updates must use the same signing key to update an existing install.
 
-To pair, start a session on the desktop and scan its QR code in the app. Manual
-entry remains available. Pairing verifies the desktop's certificate before
+To pair, start a session on the desktop, choose its Wi-Fi, Ethernet, or USB
+tether address, and scan its QR code in the app. Manual entry remains
+available. Pairing verifies the desktop's certificate before
 sending the short-lived code. QR scanning uses Google Play Services' code
 scanner, so devices without Play Services can use manual entry instead.

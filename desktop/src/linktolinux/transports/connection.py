@@ -8,6 +8,7 @@ from typing import Any
 class TransportType(str, Enum):
     WIFI = "wifi"
     USB = "usb"
+    ETHERNET = "ethernet"
     UNKNOWN = "unknown"
 
 

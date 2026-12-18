@@ -27,9 +27,28 @@ class LinkSessionService : Service() {
     private var phoneRingtone: Ringtone? = null
     private var phoneRinging = false
     private var mediaCommandAck = ""
+    private var appLaunchAck = ""
     private var lastMediaCommandId = ""
     private var lastMediaCommandAction = ""
     private var lastMediaCommandTime = 0L
+    private var lastAppLaunchId = ""
+    private var lastAppLaunchTime = 0L
+    private var screenRequestAck = ""
+    private var lastNotifiedFileOfferId = ""
+    private var lastScreenRequestId = ""
+    private var lastScreenRequestTime = 0L
+    private var controlRequestAck = ""
+    private var lastControlRequestId = ""
+    private var lastControlRequestTime = 0L
+    private var desktopShareAck = ""
+    private var lastDesktopShareRequestId = ""
+    private var lastDesktopShareRequestTime = 0L
+    private var lastPhoneFsRequestId = ""
+    private var lastPhoneFsRequestTime = 0L
+    private var lastPhoneFileId = ""
+    private var notificationCommandAck = ""
+    private var lastNotificationCommandId = ""
+    private var lastNotificationCommandTime = 0L
     private var messageJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -80,8 +99,130 @@ class LinkSessionService : Service() {
             val session = ActiveLink.session ?: break
             try {
                 val prefs = getSharedPreferences("link_to_linux_pairing", Context.MODE_PRIVATE)
-                val status = session.sendStatus(this, prefs.getBoolean("clipboard_sync", false), phoneRinging, mediaCommandAck)
+                val status = session.sendStatus(
+                    this,
+                    prefs.getBoolean("clipboard_sync", false),
+                    phoneRinging,
+                    mediaCommandAck,
+                    appLaunchAck,
+                    screenRequestAck,
+                    controlRequestAck,
+                    desktopShareAck,
+                    notificationCommandAck,
+                )
                 mediaCommandAck = ""
+                appLaunchAck = ""
+                screenRequestAck = ""
+                controlRequestAck = ""
+                desktopShareAck = ""
+                notificationCommandAck = ""
+                status.optJSONObject("app_launch")?.let { command ->
+                    val commandId = command.optString("id")
+                    val packageName = command.optString("package")
+                    val now = System.currentTimeMillis()
+                    if (commandId.isNotBlank() && packageName.isNotBlank()) {
+                        val isNewCommand = commandId != lastAppLaunchId || now - lastAppLaunchTime > 5000
+                        if (isNewCommand) {
+                            lastAppLaunchId = commandId
+                            lastAppLaunchTime = now
+                            // A stream request needs Android's capture prompt, so
+                            // it always starts from a notification the user taps.
+                            val result = if (command.optBoolean("stream")) {
+                                postAppStreamNotification(this, packageName)
+                                "stream-notification"
+                            } else {
+                                runCatching { launchInstalledApp(this, packageName) }
+                                    .getOrDefault("unavailable")
+                            }
+                            Log.d("LinkToLinux", "App launch $packageName: $result")
+                            appLaunchAck = commandId
+                        } else {
+                            appLaunchAck = commandId
+                        }
+                    }
+                }
+                status.optJSONObject("apps_request")?.let { request ->
+                    Log.d("LinkToLinux", "Desktop requested app page ${request.optInt("offset", 0)}.")
+                    runCatching { session.sendInstalledAppsPage(this, request) }
+                        .onFailure { Log.w("LinkToLinux", "App list request failed: ${it.message}") }
+                }
+                status.optJSONObject("screen_request")?.let { request ->
+                    val requestId = request.optString("id")
+                    if (requestId.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val isNew = requestId != lastScreenRequestId || now - lastScreenRequestTime > 5_000
+                        lastScreenRequestId = requestId
+                        lastScreenRequestTime = now
+                        if (isNew) {
+                            Log.d("LinkToLinux", "Desktop requested screen sharing (id=$requestId).")
+                            runCatching { postScreenRequestNotification() }
+                        }
+                        screenRequestAck = requestId
+                    }
+                }
+                status.optJSONObject("control_request")?.let { request ->
+                    val requestId = request.optString("id")
+                    if (requestId.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val isNew = requestId != lastControlRequestId || now - lastControlRequestTime > 5_000
+                        lastControlRequestId = requestId
+                        lastControlRequestTime = now
+                        if (isNew) runCatching { postControlRequestNotification() }
+                        controlRequestAck = requestId
+                    }
+                }
+                status.optJSONObject("desktop_share_request")?.let { request ->
+                    val requestId = request.optString("id")
+                    if (requestId.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val isNew = requestId != lastDesktopShareRequestId || now - lastDesktopShareRequestTime > 5_000
+                        lastDesktopShareRequestId = requestId
+                        lastDesktopShareRequestTime = now
+                        if (isNew) runCatching { openDesktopViewer() }
+                        desktopShareAck = requestId
+                    }
+                }
+                status.optJSONObject("phonefs_request")?.let { request ->
+                    val requestId = request.optString("id")
+                    val now = System.currentTimeMillis()
+                    if (requestId.isNotBlank() && (requestId != lastPhoneFsRequestId || now - lastPhoneFsRequestTime > 5_000)) {
+                        lastPhoneFsRequestId = requestId
+                        lastPhoneFsRequestTime = now
+                        runCatching { session.sendPhoneFiles(this, request.optString("media", "image")) }
+                            .onFailure { Log.w("LinkToLinux", "Phone file list failed: ${it.message}") }
+                    }
+                }
+                val phoneFileId = status.optString("phonefs_download_id")
+                if (phoneFileId.isNotBlank() && phoneFileId != lastPhoneFileId) {
+                    lastPhoneFileId = phoneFileId
+                    runCatching {
+                        val name = session.sendPhoneFile(this, phoneFileId)
+                        postTransferNotification(this, "Desktop received $name", "The selected phone file was saved on your Linux desktop.")
+                    }.onFailure { Log.w("LinkToLinux", "Phone file send failed: ${it.message}") }
+                }
+                status.optJSONObject("notification_command")?.let { command ->
+                    val commandId = command.optString("id")
+                    if (commandId.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val isNew = commandId != lastNotificationCommandId || now - lastNotificationCommandTime > 5_000
+                        if (isNew) {
+                            lastNotificationCommandId = commandId
+                            lastNotificationCommandTime = now
+                            val key = command.optString("key")
+                            val action = command.optString("action")
+                            val done = when (action) {
+                                "reply" -> PhoneNotificationListener.reply(this, key, command.optString("text"))
+                                "dismiss" -> PhoneNotificationListener.dismiss(this, key)
+                                "app_action" -> PhoneNotificationListener.runAction(
+                                    this, key, command.optInt("index", -1)
+                                )
+                                else -> false
+                            }
+                            Log.d("LinkToLinux", "Notification $action for $key: $done")
+                        }
+                        notificationCommandAck = commandId
+                    }
+                }
                 status.optJSONObject("media_command")?.let { command ->
                     val commandId = command.optString("id")
                     val commandAction = command.optString("action")
@@ -105,7 +246,9 @@ class LinkSessionService : Service() {
                 }
                 runCatching { updatePhoneRinging(status.optBoolean("ring_phone")) }
                 if (status.optBoolean("photos_requested")) {
-                    runCatching { session.sendPhonePhotos(this) }
+                    val query = status.optString("photos_query")
+                    val collection = status.optString("photos_collection", "recent")
+                    runCatching { session.sendPhonePhotos(this, query, collection) }
                 }
                 val requestedPhotoId = status.optString("photo_download_id")
                 if (requestedPhotoId.isNotBlank()) {
@@ -115,11 +258,23 @@ class LinkSessionService : Service() {
                         if (mode != "view") postTransferNotification(this, "Desktop received $name", "The selected phone photo was saved on your Linux desktop.")
                     }
                 }
+                status.optJSONObject("display_config")?.let { config ->
+                    runCatching { DisplayConfigStore.update(config) }
+                }
+                runCatching { UsbLinkStore.update(status.optString("usb_host", "")) }
                 status.optJSONObject("desktop_status")?.let { desktopStatus ->
                     val update = Intent(ACTION_STATUS_UPDATED)
                         .putExtra(EXTRA_DESKTOP_STATUS, desktopStatus.toString())
                         .setPackage(packageName)
-                    status.optJSONObject("file_offer")?.let { update.putExtra(EXTRA_FILE_OFFER, it.toString()) }
+                    status.optJSONObject("file_offer")?.let { offer ->
+                        update.putExtra(EXTRA_FILE_OFFER, offer.toString())
+                        val offerId = offer.optString("transfer_id")
+                        val filename = offer.optString("filename").ifBlank { "A file" }
+                        if (offerId.isNotBlank() && offerId != lastNotifiedFileOfferId) {
+                            lastNotifiedFileOfferId = offerId
+                            postIncomingFileNotification(filename)
+                        }
+                    }
                     sendBroadcast(update)
                 }
                 updateNotification()
@@ -189,8 +344,165 @@ class LinkSessionService : Service() {
             .build()
     }
 
+    /** Tells the user a laptop file is waiting and has to be saved. */
+    private fun postIncomingFileNotification(filename: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channelId = "incoming_files"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Incoming files", NotificationManager.IMPORTANCE_HIGH)
+                    .apply { description = "Shown when the laptop sends a file that still needs to be saved." },
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            44893,
+            Intent(this, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_PAGE, "Files")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Save $filename")
+            .setContentText("Your laptop sent a file. Open Files and tap Save to phone.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .build()
+        manager.notify(44893, notification)
+    }
+
     private fun updateNotification() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    /** Offers to stream one app into its own window on the desktop. */
+    private fun postAppStreamNotification(context: Context, packageName: String) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val channelId = APP_STREAM_CHANNEL_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "App windows", NotificationManager.IMPORTANCE_DEFAULT)
+                    .apply { description = "Shown when the desktop asks to open a phone app in its own window." },
+            )
+        }
+        val label = runCatching {
+            context.packageManager.getApplicationLabel(
+                context.packageManager.getApplicationInfo(packageName, 0),
+            ).toString()
+        }.getOrNull().orEmpty().ifBlank { "this app" }
+        val open = PendingIntent.getActivity(
+            context,
+            packageName.hashCode(),
+            Intent(context, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_PAGE, "Apps")
+                .putExtra(MainActivity.EXTRA_ACTION, "stream_app:$packageName")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Open $label on your desktop")
+            .setContentText("Tap, then pick this app in Android's capture prompt to give it its own window.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(packageName.hashCode() and 0x7fffffff, notification)
+    }
+
+    /** Tells the user the desktop asked to see the phone screen. */
+    private fun postScreenRequestNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channelId = SCREEN_REQUEST_CHANNEL_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Screen sharing requests", NotificationManager.IMPORTANCE_DEFAULT)
+                    .apply { description = "Shown when your paired desktop asks to view this phone's screen." },
+            )
+        }
+        val openScreen = PendingIntent.getActivity(
+            this,
+            SCREEN_REQUEST_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_PAGE, "Display")
+                .putExtra(MainActivity.EXTRA_ACTION, "share")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Desktop is asking to view your screen")
+            .setContentText("Tap to open the capture prompt. Android still asks for your permission.")
+            .setContentIntent(openScreen)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(SCREEN_REQUEST_NOTIFICATION_ID, notification)
+    }
+
+    /** Tells the user the desktop asked for touch and keyboard control. */
+    private fun postControlRequestNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channelId = CONTROL_REQUEST_CHANNEL_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Desktop control requests", NotificationManager.IMPORTANCE_DEFAULT)
+                    .apply { description = "Shown when your paired desktop asks to control this phone." },
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            CONTROL_REQUEST_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_PAGE, "Display")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setContentTitle("Desktop is asking to control this phone")
+            .setContentText("Tap to allow touch and keyboard control. Nothing is allowed until you do.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(CONTROL_REQUEST_NOTIFICATION_ID, notification)
+    }
+
+    /** Opens the desktop viewer on this phone without waiting for a notification tap. */
+    private fun openDesktopViewer() {
+        NavigationRequest.request("Desktop", "view_desktop")
+        val openIntent = Intent(this, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_PAGE, "Desktop")
+            .putExtra(MainActivity.EXTRA_ACTION, "view_desktop")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        val open = PendingIntent.getActivity(
+            this,
+            DESKTOP_SHARE_CHANNEL_ID.hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val manager = getSystemService(NotificationManager::class.java)
+        val channelId = DESKTOP_SHARE_CHANNEL_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Desktop viewing", NotificationManager.IMPORTANCE_HIGH)
+                    .apply {
+                        description = "Opens the desktop viewer when a paired computer starts a display session."
+                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    },
+            )
+        }
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Link Display")
+            .setContentText("Opening the desktop full screen.")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setContentIntent(open)
+            .setFullScreenIntent(open, true)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(DESKTOP_SHARE_NOTIFICATION_ID, notification)
+        runCatching { startActivity(openIntent) }
     }
 
     private fun updatePhoneRinging(shouldRing: Boolean) {
@@ -256,5 +568,12 @@ class LinkSessionService : Service() {
         const val EXTRA_FILE_OFFER = "file_offer"
         private const val CHANNEL_ID = "link_session"
         private const val NOTIFICATION_ID = 44888
+        private const val SCREEN_REQUEST_CHANNEL_ID = "screen_request"
+        private const val SCREEN_REQUEST_NOTIFICATION_ID = 44890
+        private const val CONTROL_REQUEST_CHANNEL_ID = "control_request"
+        private const val CONTROL_REQUEST_NOTIFICATION_ID = 44891
+        private const val APP_STREAM_CHANNEL_ID = "app_stream"
+        private const val DESKTOP_SHARE_CHANNEL_ID = "desktop_share"
+        private const val DESKTOP_SHARE_NOTIFICATION_ID = 44892
     }
 }
