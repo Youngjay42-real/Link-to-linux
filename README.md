@@ -6,6 +6,8 @@
 
 <p align="center"><strong>Connect your Android phone and Linux desktop.</strong></p>
 
+<p align="center"><a href="https://youngjay42-real.github.io/Link-to-linux/">Project website</a></p>
+
 <p align="center">
   <a href="https://github.com/Youngjay42-real/Link-to-linux/releases">
     <img alt="GitHub release downloads" height="44" src="https://img.shields.io/github/downloads/Youngjay42-real/Link-to-linux/total?label=downloads&color=2ea44f&style=for-the-badge">
@@ -37,6 +39,14 @@ Remote input lets an Android phone act as a touchpad and live text keyboard afte
 ![Link to Linux devices page](screenshots/desktop-devices.png)
 
 ![Link to Linux screen sharing, currently in beta](screenshots/desktop-screen.png)
+
+### Phone
+
+![Link to Linux phone Home page](screenshots/android-home.png)
+
+![Link to Linux phone Devices page](screenshots/android-devices.png)
+
+![Link to Linux phone More page](screenshots/android-more.png)
 
 ## Downloads
 
