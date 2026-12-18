@@ -48,9 +48,8 @@ nav {
 nav a { text-decoration: none; }
 
 main {
-  width: min(920px, calc(100% - 32px));
-  margin: 0 auto;
-  padding: 36px 0 48px;
+  width: 100%;
+  padding: 36px 24px 48px;
 }
 
 .intro { margin-bottom: 40px; }
@@ -148,9 +147,7 @@ pre {
 }
 
 footer {
-  width: min(920px, calc(100% - 32px));
-  margin: 0 auto;
-  padding: 0 0 32px;
+  padding: 0 24px 32px;
 }
 
 @media (max-width: 640px) {
