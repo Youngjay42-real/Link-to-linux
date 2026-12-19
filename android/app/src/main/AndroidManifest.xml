@@ -65,27 +65,9 @@
             android:name=".ScreenShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
-        <service
-            android:name=".PhoneControlService"
-            android:exported="true"
-            android:label="@string/phone_control_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/phone_control_service" />
-        </service>
-        <service
-            android:name=".PhoneNotificationListener"
-            android:label="Link to Linux"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
+        <!-- Accessibility and notification-listener services are omitted on purpose.
+             Play Protect blocks sideloaded APKs that declare those services, and the
+             install dialog makes a normal download look like malware. -->
     </application>
 
 </manifest>

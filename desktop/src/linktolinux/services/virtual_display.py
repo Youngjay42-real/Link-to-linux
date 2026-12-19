@@ -11,8 +11,9 @@ routes that work without root are:
 * X11 with Xorg "VirtualHeads", or an output that accepts a new mode.
 * A wlroots compositor that already exposes a headless output (wlr-randr).
 
-KDE Plasma on Wayland has no equivalent that this app can drive, so that
-session is refused instead of being presented as an extended display.
+KDE Plasma on Wayland and other desktops that expose the ScreenCast portal
+can add a virtual monitor through that portal. The portal may ask once for
+permission.
 
 The monitor is placed to the right of the primary output, or to the left when
 asked. `stop()` turns it off again and restores the previous layout.
@@ -101,7 +102,7 @@ class VirtualDisplayManager:
         return self._backend
 
     def grab_jpeg(self) -> tuple[bytes, int, int] | None:
-        """Latest JPEG from the GNOME virtual monitor, or None on other desktops."""
+        """Latest JPEG from a GNOME or portal virtual monitor, or None."""
         gnome = self._gnome
         if gnome is None:
             return None
@@ -130,8 +131,15 @@ class VirtualDisplayManager:
             return self._start_sway(self.config)
         if desktop == "x11":
             return self._start_x11(self.config)
+        if desktop == "kde":
+            return self._start_portal(self.config)
         if desktop == "wayland":
-            return self._start_wayland(self.config)
+            started = self._start_wayland(self.config)
+            if started.ok:
+                return started
+            return self._start_portal(self.config)
+        if desktop == "niri":
+            return self._start_portal(self.config)
         return ExtendResult(False, self._unsupported_reason())
 
     def stop(self) -> None:
@@ -149,7 +157,7 @@ class VirtualDisplayManager:
                 gnome.stop()
             except Exception:
                 pass
-        if not output or backend == "gnome":
+        if not output or backend in {"gnome", "portal"}:
             return
         if backend == "hyprland":
             _remove_hyprland(output, created)
@@ -169,9 +177,8 @@ class VirtualDisplayManager:
             )
         if desktop == "kde":
             return (
-                "KDE Plasma on Wayland has no interface this app can use to add a monitor. "
-                "Extend works on GNOME Wayland, Hyprland, sway, and on X11 desktops that "
-                "have a virtual output. An X11 session of Plasma can use that X11 path."
+                "KDE Plasma did not add a virtual monitor. The desktop portal has to "
+                "allow screen sharing, and Plasma has to offer a virtual ScreenCast source."
             )
         if desktop == "niri":
             return (
@@ -193,6 +200,23 @@ class VirtualDisplayManager:
         return "No free virtual output was found on this X11 display."
 
     # -- GNOME ----------------------------------------------------------------
+
+    def _start_portal(self, config: DisplayConfig) -> ExtendResult:
+        from linktolinux.services.portal_display import PortalCast, portal_virtual_available
+
+        if not portal_virtual_available():
+            return ExtendResult(False, self._unsupported_reason())
+        cast = PortalCast()
+        ok, message = cast.start_virtual(config)
+        if not ok or cast.geometry is None:
+            cast.stop()
+            return ExtendResult(False, message or self._unsupported_reason())
+        self._gnome = cast
+        self.output = cast.output or "Virtual"
+        self._backend = "portal"
+        self._created = True
+        self._geometry = cast.geometry
+        return ExtendResult(True, message, cast.geometry)
 
     def _start_gnome(self, config: DisplayConfig) -> ExtendResult:
         from linktolinux.services.gnome_display import GnomeCast, mutter_screencast_available, pipewire_jpeg_available

@@ -11,6 +11,7 @@ command -v rpmbuild >/dev/null || { echo "rpmbuild is required to build the Fedo
 VERSION="$VERSION" "$ROOT/packaging/build_deb.sh"
 VERSION="$VERSION" "$ROOT/packaging/build_rpm.sh"
 VERSION="$VERSION" "$ROOT/packaging/build_portable_tarball.sh"
+VERSION="$VERSION" "$ROOT/packaging/build_appimage.sh"
 
 tar -czf "$ROOT/dist/LinkToLinux-${VERSION}-source.tar.gz" \
     --exclude='./dist' \
@@ -52,6 +53,7 @@ rm -f "$RELEASE/LinkToLinux-Android.apk" \
     "$RELEASE/linktolinux_${VERSION}_all.deb" \
     "$RELEASE/linktolinux-${VERSION}-1.noarch.rpm" \
     "$RELEASE/LinkToLinux-${VERSION}-Linux.tar.gz" \
+    "$RELEASE/LinkToLinux-${VERSION}-x86_64.AppImage" \
     "$RELEASE/LinkToLinux-${VERSION}-source.tar.gz" \
     "$RELEASE/README.md" \
     "$RELEASE/CHANGELOG.md"
@@ -60,6 +62,7 @@ install -m 0644 "$APK" "$RELEASE/LinkToLinux-Android.apk"
 install -m 0644 "$ROOT/dist/linktolinux_${VERSION}_all.deb" "$RELEASE/"
 install -m 0644 "$ROOT/dist/linktolinux-${VERSION}-1.noarch.rpm" "$RELEASE/"
 install -m 0644 "$ROOT/dist/LinkToLinux-${VERSION}-Linux.tar.gz" "$RELEASE/"
+install -m 0755 "$ROOT/dist/LinkToLinux-${VERSION}-x86_64.AppImage" "$RELEASE/"
 install -m 0644 "$ROOT/dist/LinkToLinux-${VERSION}-source.tar.gz" "$RELEASE/"
 install -m 0644 "$ROOT/packaging/RELEASE_README.md" "$RELEASE/README.md"
 install -m 0644 "$ROOT/packaging/RELEASE_NOTES.md" "$RELEASE/CHANGELOG.md"
@@ -77,6 +80,7 @@ install -m 0644 "$ROOT/packaging/screenshots/android-home.png" "$RELEASE/screens
         "linktolinux_${VERSION}_all.deb" \
         "linktolinux-${VERSION}-1.noarch.rpm" \
         "LinkToLinux-${VERSION}-Linux.tar.gz" \
+        "LinkToLinux-${VERSION}-x86_64.AppImage" \
         "LinkToLinux-${VERSION}-source.tar.gz"
 ) > "$ROOT/dist/SHA256SUMS-${VERSION}.txt"
 (
@@ -86,6 +90,7 @@ install -m 0644 "$ROOT/packaging/screenshots/android-home.png" "$RELEASE/screens
         "linktolinux_${VERSION}_all.deb" \
         "linktolinux-${VERSION}-1.noarch.rpm" \
         "LinkToLinux-${VERSION}-Linux.tar.gz" \
+        "LinkToLinux-${VERSION}-x86_64.AppImage" \
         "LinkToLinux-${VERSION}-source.tar.gz"
 ) > "$RELEASE/SHA256SUMS-${VERSION}.txt"
 echo "Binary-only release bundle prepared at $RELEASE"

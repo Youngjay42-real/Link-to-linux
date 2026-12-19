@@ -49,7 +49,8 @@ Section: net
 Priority: optional
 Architecture: all
 Maintainer: YoungTechsperts
-Depends: python3 (>= 3.11), python3-gi, python3-segno, python3-packaging, gir1.2-gtk-4.0, gir1.2-adw-1, openssl
+Depends: python3 (>= 3.11), python3-gi, python3-pil, python3-segno, python3-packaging, gir1.2-gtk-4.0, gir1.2-adw-1, adwaita-icon-theme, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, openssl
+Recommends: xdg-desktop-portal
 Description: Link to Linux desktop companion
  Securely connect an Android phone and Linux desktop over a local network.
  Includes phone pairing, file transfer, photo browsing, status, notifications,

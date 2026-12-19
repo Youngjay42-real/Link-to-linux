@@ -106,6 +106,7 @@ internal fun HomeScreen(
     connectionIsError: Boolean,
     transferMessage: String,
     transferProgress: FileTransferProgress?,
+    onCancelTransfer: () -> Unit = {},
     desktopStatus: DesktopStatus?,
     updateInfo: UpdateInfo?,
     onDismissUpdate: () -> Unit,
@@ -149,6 +150,7 @@ internal fun HomeScreen(
                 transferredBytes = transferProgress.transferredBytes,
                 totalBytes = transferProgress.totalBytes,
                 startedAtMillis = transferProgress.startedAtMillis,
+                onCancel = onCancelTransfer,
             )
         } else {
             AppCard(contentPadding = PaddingValues(14.dp)) {
@@ -167,7 +169,7 @@ internal fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Send a file or photo to your desktop.",
+                            text = "Send files or photos to your desktop.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -817,6 +819,7 @@ internal fun FilesScreen(
     connected: Boolean,
     onChoose: () -> Unit,
     transferProgress: FileTransferProgress?,
+    onCancelTransfer: () -> Unit = {},
     photos: Boolean = false,
     phonePhotoAccess: Boolean = false,
     onGrantPhonePhotoAccess: () -> Unit = {},
@@ -845,6 +848,7 @@ internal fun FilesScreen(
                         transferredBytes = transferProgress.transferredBytes,
                         totalBytes = transferProgress.totalBytes,
                         startedAtMillis = transferProgress.startedAtMillis,
+                        onCancel = onCancelTransfer,
                     )
                 }
             }

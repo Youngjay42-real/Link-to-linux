@@ -23,13 +23,13 @@ identity="${ID:-} ${ID_LIKE:-}"
 
 if [[ "$identity" == *debian* || "$identity" == *ubuntu* || "$identity" == *linuxmint* || "$identity" == *pop* ]]; then
     sudo apt-get update
-    sudo apt-get install -y python3 python3-gi python3-segno python3-packaging gir1.2-gtk-4.0 gir1.2-adw-1 openssl
+    sudo apt-get install -y python3 python3-gi python3-pil python3-segno python3-packaging gir1.2-gtk-4.0 gir1.2-adw-1 adwaita-icon-theme openssl
 elif [[ "$identity" == *fedora* || "$identity" == *rhel* || "$identity" == *centos* || "$identity" == *nobara* ]]; then
-    sudo dnf install -y python3 python3-gobject python3-segno python3-packaging gtk4 libadwaita openssl
+    sudo dnf install -y python3 python3-gobject python3-pillow python3-segno python3-packaging gtk4 libadwaita adwaita-icon-theme gstreamer1-plugin-pipewire gstreamer1-plugins-good openssl
 elif [[ "$identity" == *arch* ]]; then
-    sudo pacman -S --needed --noconfirm python python-gobject python-segno python-packaging gtk4 libadwaita openssl
+    sudo pacman -S --needed --noconfirm python python-gobject python-pillow python-segno python-packaging gtk4 libadwaita adwaita-icon-theme gst-plugin-pipewire gst-plugins-good openssl
 else
-    echo "Install Python 3.11 or newer, PyGObject, Segno, python-packaging, GTK 4, libadwaita, and OpenSSL with your package manager, then run this script again." >&2
+    echo "Install Python 3.11 or newer, PyGObject, Pillow, Segno, python-packaging, GTK 4, libadwaita, and OpenSSL with your package manager, then run this script again." >&2
     exit 1
 fi
 

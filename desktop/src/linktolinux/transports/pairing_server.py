@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 from linktolinux.services.mirror_video import DesktopMirrorSenderSession, MirrorVideoSession
+from linktolinux.services.sent_files import file_key, load_sent_files, remember_sent_file
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -459,9 +460,13 @@ class DesktopPairingServer:
         self.received_files: list[dict] = []
         self.pending_desktop_files: dict[str, dict] = {}
         self._desktop_files_lock = threading.Lock()
+        self._sent_file_keys = load_sent_files()
         self.file_sent_listeners: list[Callable[[dict], None]] = []
         self.transfer_progress_listeners: list[Callable[[dict | None], None]] = []
         self._transfer_lock = threading.Lock()
+        self._transfer_io_lock = threading.Lock()
+        self._active_transfer: dict | None = None
+        self._transfer_cancel_requested = False
         self._transfer_progress: dict | None = None
         self._transfer_progress_notified = 0.0
         self.notification_listeners: list[Callable[[dict], None]] = []
@@ -677,9 +682,16 @@ class DesktopPairingServer:
                             self._reply({"kind": "error", "message": "Control message must be a JSON object."})
                             continue
                         try:
-                            response = owner._process_session_message(
-                                device_id, device_name.strip(), message, transfer
-                            )
+                            kind = message.get("kind")
+                            if isinstance(kind, str) and kind.startswith("file"):
+                                with owner._transfer_io_lock:
+                                    response = owner._process_session_message(
+                                        device_id, device_name.strip(), message, transfer
+                                    )
+                            else:
+                                response = owner._process_session_message(
+                                    device_id, device_name.strip(), message, transfer
+                                )
                             request_id = message.get("request_id")
                             if isinstance(request_id, str):
                                 response["request_id"] = request_id
@@ -784,8 +796,22 @@ class DesktopPairingServer:
     def _clear_transfer(self, transfer: dict) -> None:
         had_transfer = bool(transfer.get("id"))
         transfer.clear()
+        if self._active_transfer is transfer:
+            self._active_transfer = None
         if had_transfer:
             self._set_transfer_progress(None, force=True)
+
+    def _raise_if_transfer_cancelled(self, transfer: dict) -> None:
+        if not self._transfer_cancel_requested:
+            return
+        self._transfer_cancel_requested = False
+        if transfer.get("direction") == "outgoing":
+            transfer_id = transfer.get("id")
+            if isinstance(transfer_id, str):
+                with self._desktop_files_lock:
+                    self.pending_desktop_files.pop(transfer_id, None)
+        self._discard_transfer(transfer)
+        raise ValueError("The transfer was cancelled.")
 
     def add_notification_listener(self, listener: Callable[[dict], None]) -> None:
         self.notification_listeners.append(listener)
@@ -999,6 +1025,19 @@ class DesktopPairingServer:
             self._pending_phone_photo_id = media_id
             self._pending_phone_photo_mode = mode
 
+    def desktop_file_repeat_reason(self, file_path: str) -> str:
+        path = Path(file_path).expanduser().resolve(strict=True)
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with self._desktop_files_lock:
+            queued = any(offer.get("path") == str(path) for offer in self.pending_desktop_files.values())
+        if queued:
+            return "queued"
+        if file_key(path.name[:240], size) in self._sent_file_keys:
+            return "sent"
+        return ""
+
     def queue_desktop_file(self, file_path: str) -> str:
         path = Path(file_path).expanduser().resolve(strict=True)
         if not path.is_file():
@@ -1021,6 +1060,23 @@ class DesktopPairingServer:
     def cancel_desktop_file(self, transfer_id: str) -> bool:
         with self._desktop_files_lock:
             return self.pending_desktop_files.pop(transfer_id, None) is not None
+
+    def cancel_active_transfer(self) -> bool:
+        """Stop the file transfer that is running now, including a mistaken send."""
+        with self._transfer_io_lock:
+            transfer = self._active_transfer
+            if not transfer or not transfer.get("id"):
+                return False
+            self._transfer_cancel_requested = True
+            if transfer.get("direction") == "outgoing":
+                transfer_id = transfer.get("id")
+                if isinstance(transfer_id, str):
+                    with self._desktop_files_lock:
+                        self.pending_desktop_files.pop(transfer_id, None)
+            self._discard_transfer(transfer)
+            self._active_transfer = None
+            self._transfer_cancel_requested = False
+            return True
 
     def queue_clipboard_text(self, text: str | None) -> None:
         if text is not None and len(text.encode("utf-8")) > 64 * 1024:
@@ -1581,6 +1637,8 @@ class DesktopPairingServer:
                 "temporary": Path(temporary.name), "bytes_written": 0, "next_chunk": 0,
                 "digest": hashlib.sha256(), "disk_checked_at": 0,
             })
+            self._active_transfer = transfer
+            self._transfer_cancel_requested = False
             self._set_transfer_progress(self._snapshot_transfer(transfer), force=True)
             return {"kind": "file.ready", "transfer_id": transfer_id}
         if kind == "file.get.begin":
@@ -1601,6 +1659,8 @@ class DesktopPairingServer:
                 "size_expected": current_size, "bytes_read": 0, "next_chunk": 0,
                 "digest": hashlib.sha256(), "offer": offered,
             })
+            self._active_transfer = transfer
+            self._transfer_cancel_requested = False
             self._set_transfer_progress(self._snapshot_transfer(transfer), force=True)
             return {
                 "kind": "file.get.ready", "transfer_id": transfer_id,
@@ -1608,6 +1668,7 @@ class DesktopPairingServer:
                 "mime_type": offered["mime_type"], "category": offered["category"],
             }
         if kind == "file.get.chunk":
+            self._raise_if_transfer_cancelled(transfer)
             if not transfer or transfer.get("direction") != "outgoing" or message.get("transfer_id") != transfer.get("id"):
                 raise ValueError("No matching desktop file transfer is active.")
             index = message.get("index")
@@ -1638,6 +1699,7 @@ class DesktopPairingServer:
             sent["device_name"] = device_name
             sent["sha256"] = verified_sha256
             sent["sent_at"] = time.time()
+            self._sent_file_keys = remember_sent_file(str(sent["filename"]), int(sent["size_bytes"]))
             self._clear_transfer(transfer)
             for listener in tuple(self.file_sent_listeners):
                 try:
@@ -1653,6 +1715,7 @@ class DesktopPairingServer:
                 self._discard_transfer(transfer)
             return {"kind": "file.get.cancelled"}
         if kind == "file.chunk":
+            self._raise_if_transfer_cancelled(transfer)
             if not transfer or message.get("transfer_id") != transfer.get("id"):
                 raise ValueError("No matching transfer is active.")
             index = message.get("index")
@@ -1923,7 +1986,7 @@ class DesktopPairingServer:
             except Exception:
                 region = None
             on_stop = None
-            if region is not None and manager is not None and manager.backend == "gnome":
+            if region is not None and manager is not None and manager.backend in {"gnome", "portal"}:
                 frame_source = manager.grab_jpeg
             if region is not None:
                 def on_stop() -> None:

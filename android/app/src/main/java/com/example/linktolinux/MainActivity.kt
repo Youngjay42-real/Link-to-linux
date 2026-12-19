@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -510,30 +511,97 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    fun sendSelected(uri: Uri, category: String) {
+    var sendingFiles by remember { mutableStateOf(false) }
+    var pendingRepeatSend by remember { mutableStateOf<Pair<List<Uri>, String>?>(null) }
+    var pendingRepeatNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    fun rememberSentFile(name: String, sizeBytes: Long) {
+        val existing = preferences.getStringSet("sent_files", emptySet()).orEmpty().toMutableSet()
+        existing.add(sentFileKey(name, sizeBytes))
+        val trimmed = existing.toList().takeLast(200).toSet()
+        preferences.edit().putStringSet("sent_files", trimmed).apply()
+    }
+    fun wasSentBefore(name: String, sizeBytes: Long): Boolean {
+        return preferences.getStringSet("sent_files", emptySet()).orEmpty().contains(sentFileKey(name, sizeBytes))
+    }
+    fun cancelActiveTransfer() {
+        liveSession?.requestCancelTransfer()
+        transferMessage = "Cancelling transfer…"
+    }
+    fun sendSelected(uris: List<Uri>, category: String, approvedRepeats: Boolean = false) {
         val session = liveSession
         if (session == null) { transferMessage = "Connect to the desktop before sending."; return }
-        val filename = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "Selected file"
-        val startedAt = android.os.SystemClock.elapsedRealtime()
-        transferProgressState.value = FileTransferProgress(filename, "Sending", 0L, -1L, startedAt)
+        if (uris.isEmpty()) return
+        if (sendingFiles) { transferMessage = "Wait for the current transfer to finish."; return }
+        if (!approvedRepeats) {
+            val repeats = uris.mapNotNull { uri ->
+                val (name, size) = session.describeFile(context.contentResolver, uri)
+                if (wasSentBefore(name, size)) name else null
+            }
+            if (repeats.isNotEmpty()) {
+                pendingRepeatSend = uris to category
+                pendingRepeatNames = repeats
+                return
+            }
+        }
+        sendingFiles = true
         scope.launch {
-            transferMessage = "Sending…"
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    session.sendFile(context.contentResolver, uri, category) { sent, total ->
-                        transferProgressState.value = FileTransferProgress(filename, "Sending", sent, total, startedAt)
+            var sentCount = 0
+            var failure: String? = null
+            for ((index, uri) in uris.withIndex()) {
+                val filename = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "Selected file"
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                transferProgressState.value = FileTransferProgress(filename, "Sending", 0L, -1L, startedAt)
+                transferMessage = if (uris.size == 1) "Sending…" else "Sending ${index + 1} of ${uris.size}…"
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        session.sendFile(context.contentResolver, uri, category) { sent, total ->
+                            transferProgressState.value = FileTransferProgress(filename, "Sending", sent, total, startedAt)
+                        }
                     }
+                }
+                val receipt = result.getOrNull()
+                if (receipt == null) {
+                    val error = result.exceptionOrNull()
+                    failure = if (error is TransferCancelled || error?.cause is TransferCancelled) {
+                        "cancelled"
+                    } else {
+                        error?.message ?: "unknown error"
+                    }
+                    break
+                }
+                sentCount += 1
+                val size = session.describeFile(context.contentResolver, uri).second
+                rememberSentFile(receipt.filename, size)
+                postTransferNotification(context, "Desktop received ${receipt.filename}", "SHA-256 verification passed.")
+                if (uris.size == 1) {
+                    transferMessage = "Sent ${receipt.filename}. SHA-256 ${receipt.sha256.take(12)}…"
                 }
             }
             transferProgressState.value = null
-            transferMessage = result.fold({ receipt ->
-                postTransferNotification(context, "Desktop received ${receipt.filename}", "SHA-256 verification passed.")
-                "Sent ${receipt.filename}. SHA-256 ${receipt.sha256.take(12)}…"
-            }, { "Transfer failed: ${it.message ?: "unknown error"}" })
+            sendingFiles = false
+            if (failure == "cancelled") {
+                transferMessage = if (sentCount == 0) {
+                    "Transfer cancelled."
+                } else {
+                    "Sent $sentCount of ${uris.size}. Transfer cancelled."
+                }
+            } else if (failure != null) {
+                transferMessage = if (sentCount == 0) {
+                    "Transfer failed: $failure"
+                } else {
+                    "Sent $sentCount of ${uris.size}. Transfer failed: $failure"
+                }
+            } else if (uris.size > 1) {
+                transferMessage = "Sent $sentCount files. SHA-256 verification passed."
+            }
         }
     }
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { sendSelected(it, "file") } }
-    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { sendSelected(it, "photo") } }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) sendSelected(uris, "file")
+    }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) sendSelected(uris, "photo")
+    }
 
     var selectedDesktopOffer by remember { mutableStateOf<DesktopFileOffer?>(null) }
     val desktopFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
@@ -563,7 +631,13 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
                             postTransferNotification(context, "Received ${receipt.filename}", "SHA-256 verification passed.")
                             transferMessage = "Received ${receipt.filename}. SHA-256 ${receipt.sha256.take(12)}…"
                         },
-                        onFailure = { error -> transferMessage = "Receive failed: ${error.message ?: "unknown error"}" },
+                        onFailure = { error ->
+                            transferMessage = if (error is TransferCancelled || error.cause is TransferCancelled) {
+                                "Transfer cancelled."
+                            } else {
+                                "Receive failed: ${error.message ?: "unknown error"}"
+                            }
+                        },
                     )
                 }
             }
@@ -939,6 +1013,59 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
     }
     }
 
+    pendingRepeatSend?.let { (uris, category) ->
+        val names = pendingRepeatNames.joinToString(", ")
+        AlertDialog(
+            onDismissRequest = {
+                val fresh = uris.filter { uri ->
+                    val session = liveSession ?: return@filter false
+                    val (name, size) = session.describeFile(context.contentResolver, uri)
+                    !wasSentBefore(name, size)
+                }
+                pendingRepeatSend = null
+                pendingRepeatNames = emptyList()
+                if (fresh.isEmpty()) {
+                    transferMessage = "Those files were already sent."
+                } else {
+                    sendSelected(fresh, category, approvedRepeats = true)
+                }
+            },
+            title = { Text("Already sent") },
+            text = {
+                Text(
+                    if (pendingRepeatNames.size == 1) {
+                        "$names was already sent. Send it again?"
+                    } else {
+                        "These files were already sent: $names. Send them again?"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRepeatSend = null
+                    pendingRepeatNames = emptyList()
+                    sendSelected(uris, category, approvedRepeats = true)
+                }) { Text("Send again") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    val fresh = uris.filter { uri ->
+                        val session = liveSession ?: return@filter false
+                        val (name, size) = session.describeFile(context.contentResolver, uri)
+                        !wasSentBefore(name, size)
+                    }
+                    pendingRepeatSend = null
+                    pendingRepeatNames = emptyList()
+                    if (fresh.isEmpty()) {
+                        transferMessage = "Those files were already sent."
+                    } else {
+                        sendSelected(fresh, category, approvedRepeats = true)
+                    }
+                }) { Text("Don't send") }
+            },
+        )
+    }
+
     RedesignedLinkApp(
         page = page,
         onPageChange = { page = it },
@@ -1084,6 +1211,7 @@ fun LinkToLinuxApp(darkMode: Boolean, pairingLink: String?, onDarkModeChanged: (
         },
         transferMessage = transferMessage,
         transferProgress = fileTransferProgress,
+        onCancelTransfer = { cancelActiveTransfer() },
         desktopStatus = desktopStatus,
         updateInfo = updateInfo,
         onDismissUpdate = acknowledgeUpdate,
@@ -1883,7 +2011,7 @@ private fun FilesPage(
 }
 
 @Composable
-private fun TransferProgressCard(progress: FileTransferProgress) {
+private fun TransferProgressCard(progress: FileTransferProgress, onCancel: (() -> Unit)? = null) {
     Card(Modifier.fillMaxWidth()) {
         Column(
             Modifier.fillMaxWidth().padding(16.dp),
@@ -1918,6 +2046,11 @@ private fun TransferProgressCard(progress: FileTransferProgress) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (onCancel != null) {
+                OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
+                    Text("Cancel")
+                }
             }
         }
     }

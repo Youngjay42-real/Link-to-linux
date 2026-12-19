@@ -34,6 +34,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TRANSFER_CHUNK_BYTES = 256 * 1024
 
@@ -42,11 +43,22 @@ internal data class TransferReceipt(
     val sha256: String,
 )
 
+internal class TransferCancelled : java.io.IOException("Transfer cancelled.")
+
 internal class LiveLinkSession(private val socket: SSLSocket) {
     private val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
     private val writer = OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8)
     var desktopName: String = "Linux desktop"
     var reconnectToken: String = ""
+    private val cancelTransfer = AtomicBoolean(false)
+
+    fun requestCancelTransfer() {
+        cancelTransfer.set(true)
+    }
+
+    private fun throwIfTransferCancelled() {
+        if (cancelTransfer.get()) throw TransferCancelled()
+    }
     var latestDesktopStatus: DesktopStatus? = null
 
     // Channel for incoming async messages from desktop
@@ -216,6 +228,7 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
     ): TransferReceipt {
         require(offer.sizeBytes >= 0) { "The desktop reported an invalid file size." }
         var started = false
+        cancelTransfer.set(false)
         try {
             var reply = exchange(JSONObject().put("kind", "file.get.begin").put("transfer_id", offer.transferId))
             if (reply.optString("kind") != "file.get.ready") throw java.io.IOException(reply.optString("message", "Desktop did not accept the transfer."))
@@ -231,6 +244,7 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
             var lastProgressBytes = 0L
             output.use { stream ->
                 while (written < expectedSize) {
+                    throwIfTransferCancelled()
                     reply = exchange(JSONObject().put("kind", "file.get.chunk").put("transfer_id", offer.transferId).put("index", index))
                     if (reply.optString("kind") != "file.get.data" || reply.optInt("index", -1) != index) throw java.io.IOException(reply.optString("message", "Desktop file transfer was interrupted."))
                     val chunk = android.util.Base64.decode(reply.getString("data"), android.util.Base64.DEFAULT)
@@ -534,6 +548,7 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         val id = UUID.randomUUID().toString()
         val mime = resolver.getType(uri) ?: "application/octet-stream"
         var started = false
+        cancelTransfer.set(false)
         try {
             var reply = exchange(JSONObject().put("kind", "file.begin").put("transfer_id", id).put("filename", name)
                 .put("size_bytes", size).put("category", category).put("mime_type", mime))
@@ -548,6 +563,7 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
             resolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArray(TRANSFER_CHUNK_BYTES)
                 while (true) {
+                    throwIfTransferCancelled()
                     val count = input.read(buffer)
                     if (count < 0) break
                     if (count == 0) continue
@@ -598,6 +614,10 @@ internal class LiveLinkSession(private val socket: SSLSocket) {
         isClosed = true
         stopMessageListener()
         runCatching { socket.close() }
+    }
+
+    fun describeFile(resolver: ContentResolver, uri: Uri): Pair<String, Long> {
+        return queryName(resolver, uri) to querySize(resolver, uri)
     }
 
     private fun queryName(resolver: ContentResolver, uri: Uri): String {

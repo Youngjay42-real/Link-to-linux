@@ -7,20 +7,20 @@ For release downloads and the shortest setup instructions, see the project [READ
 Debian or Ubuntu:
 
 ```bash
-sudo apt install ./linktolinux_1.3.0_all.deb
+sudo apt install ./linktolinux_1.3.1_all.deb
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install ./linktolinux-1.3.0-1.noarch.rpm
+sudo dnf install ./linktolinux-1.3.1-1.noarch.rpm
 ```
 
 Arch, Manjaro, EndeavourOS, and other distributions:
 
 ```bash
-tar -xzf LinkToLinux-1.3.0-Linux.tar.gz
-cd LinkToLinux-1.3.0-Linux
+tar -xzf LinkToLinux-1.3.1-Linux.tar.gz
+cd LinkToLinux-1.3.1-Linux
 ./install.sh
 ```
 
@@ -56,4 +56,4 @@ Install Android Studio with Android SDK Platform 35 and open the `android/` dire
 
 ## Linux packages
 
-Run `packaging/build_deb.sh`, `packaging/build_rpm.sh`, or `packaging/build_portable_tarball.sh` to build the matching package. `packaging/build_release_bundle.sh` assembles all release artifacts and expects a signed Android release APK and `rpmbuild` to be available. The portable archive needs GTK 4, libadwaita, Python 3.11+, PyGObject, Segno, Python Packaging, and OpenSSL from the Linux distribution.
+Run `packaging/build_deb.sh`, `packaging/build_rpm.sh`, `packaging/build_portable_tarball.sh`, or `packaging/build_appimage.sh` to build the matching package. `packaging/build_release_bundle.sh` assembles all release artifacts and expects a signed Android release APK and `rpmbuild` to be available. The portable archive and AppImage need GTK 4, libadwaita, Python 3.11+, PyGObject, Segno, Python Packaging, and OpenSSL from the Linux distribution. The AppImage builder also needs ImageMagick, and it downloads `appimagetool` when that tool is not already installed.

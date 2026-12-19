@@ -30,11 +30,16 @@ BuildArch:      $ARCH
 Source0:        %{name}-%{version}.tar.gz
 Requires:       python3 >= 3.11
 Requires:       python3-gobject
+Requires:       python3-pillow
 Requires:       python3-segno
 Requires:       python3-packaging
 Requires:       gtk4
 Requires:       libadwaita
+Requires:       adwaita-icon-theme
+Requires:       gstreamer1-plugin-pipewire
+Requires:       gstreamer1-plugins-good
 Requires:       openssl
+Recommends:     xdg-desktop-portal
 
 %description
 Pair an Android phone with a Linux desktop and exchange files, browse photos,

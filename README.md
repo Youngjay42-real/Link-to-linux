@@ -27,7 +27,7 @@ Link to Linux is an Android companion and GTK desktop app for sharing selected p
 - Control supported Android media sessions from the desktop, including track details and playback controls.
 - Opt in to notification forwarding and text clipboard sharing. Mute individual noisy phone apps on the desktop without turning off all notification forwarding.
 
-Some features require Android permissions and an active connection. Media controls require Android notification access and a media app that exposes an active playback session.
+Some features require Android permissions and an active connection. This release does not request Android notification access or accessibility control, because Play Protect blocks sideloaded apps that declare those services. Notification forwarding, media controls, and desktop control of the phone are off.
 Remote input lets an Android phone act as a touchpad and live text keyboard after you enable it on the desktop. Move with one finger, tap to click, scroll vertically or horizontally with two fingers, and tap with two fingers for a right-click. The keyboard uses the phone's autocorrect and autocomplete, and Enter sends the key and clears the field. Enter full-screen remote mode to expand the touchpad and hide app navigation; use **Exit full screen** or Android Back to return to other functions. Screen sharing opens a movable, resizable phone window on the desktop once you allow it there and accept Android's capture prompt. On Android 14 and newer, choose **Single app** in that prompt to send only one app and keep using the phone for something else; older versions can only mirror the whole screen. Launching an app from the desktop asks the phone to open it and starts a share so it appears in a window on the desktop; accept Android's prompt, and on Android 14+ choose **Single app** so the phone stays free. App audio can follow the screen when the phone's audio capture and the app allow it. The window is interactive only after you enable the Link to Linux accessibility service in Android settings and turn on **Allow desktop control** in the phone's Display page; tap, swipe, scroll, right-click for Back, and type from there. Android's single-app sharing may not route those gestures, so whole-screen sharing is the reliable choice for control. Android apps keep running on the phone and are shown in this window, not as native Linux windows. Apps launch from the desktop through the paired phone; on Android 10+ a background launch may appear as a tap-to-open notification. File transfers on Android show progress, speed, and remaining time, with human-readable file sizes. On Wayland, remote input requires `ydotool`, its user service, and distribution-specific `/dev/uinput` access.
 
 ## Screenshots
@@ -55,9 +55,10 @@ Download the current APK and Linux packages from [GitHub Releases](https://githu
 | Platform | Download |
 | --- | --- |
 | Android | [APK](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-Android.apk) |
-| Debian or Ubuntu | [`.deb`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.3.0_all.deb) |
-| Fedora | [`.rpm`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.3.0-1.noarch.rpm) |
-| Arch and other Linux distributions | [Portable archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.3.0-Linux.tar.gz) |
+| Debian or Ubuntu | [`.deb`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux_1.3.1_all.deb) |
+| Fedora | [`.rpm`](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/linktolinux-1.3.1-1.noarch.rpm) |
+| Arch and other Linux distributions | [Portable archive](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.3.1-Linux.tar.gz) |
+| AppImage | [AppImage](https://github.com/Youngjay42-real/Link-to-linux/releases/latest/download/LinkToLinux-1.3.1-x86_64.AppImage) |
 
 To receive notifications for future releases, open the repository on GitHub and select **Watch → Custom → Releases**.
 
@@ -68,22 +69,31 @@ Link to Linux also checks for published stable updates at startup and periodical
 Debian or Ubuntu:
 
 ```bash
-sudo apt install ./linktolinux_1.3.0_all.deb
+sudo apt install ./linktolinux_1.3.1_all.deb
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install ./linktolinux-1.3.0-1.noarch.rpm
+sudo dnf install ./linktolinux-1.3.1-1.noarch.rpm
 ```
 
 Arch, Manjaro, EndeavourOS, and other distributions extract the portable archive and run its installer. The script installs that distro's GTK packages, then adds Link to Linux to the applications menu:
 
 ```bash
-tar -xzf LinkToLinux-1.3.0-Linux.tar.gz
-cd LinkToLinux-1.3.0-Linux
+tar -xzf LinkToLinux-1.3.1-Linux.tar.gz
+cd LinkToLinux-1.3.1-Linux
 ./install.sh
 ```
+
+AppImage:
+
+```bash
+chmod +x LinkToLinux-1.3.1-x86_64.AppImage
+./LinkToLinux-1.3.1-x86_64.AppImage
+```
+
+The AppImage uses the system Python 3, GTK 4, and libadwaita packages.
 
 Install `LinkToLinux-Android.apk` on the phone. The APK is signed outside Google Play, so Android may ask you to allow the install. Turn Play Protect back on afterward if you had to pause it.
 

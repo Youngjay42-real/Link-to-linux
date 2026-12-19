@@ -224,25 +224,15 @@ fun DisplayScreen(
                     )
                 }
                 Switch(
-                    checked = allowControl,
-                    onCheckedChange = { enabled ->
-                        allowControl = enabled
-                        preferences.edit().putBoolean("allow_desktop_control", enabled).apply()
-                        if (enabled && !PhoneControlService.ready(context)) {
-                            runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                        }
-                    },
+                    checked = false,
+                    onCheckedChange = {},
+                    enabled = false,
                 )
             }
             Text(
-                text = if (controlReady) "Accessibility access is enabled." else "Accessibility access is not enabled yet.",
+                text = "Desktop control is off in this install. Android blocks sideloaded apps that declare an accessibility service.",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (controlReady) LinkTheme.colors.connected else LinkTheme.colors.warning,
-            )
-            SecondaryActionButton(
-                text = "Open accessibility settings",
-                onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
-                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
@@ -511,7 +501,7 @@ fun NotificationsScreen(
                         ),
                 )
                 Text(
-                    text = if (accessGranted) "Notification access allowed" else "Notification access not allowed",
+                    text = if (accessGranted) "Notification access allowed" else "Notification access is not part of this install",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -526,14 +516,9 @@ fun NotificationsScreen(
         if (!accessGranted) {
             AppCard {
                 Text(
-                    text = "If Android says the app was denied access, open app info, allow restricted settings, then enable notification access for Link to Linux.",
+                    text = "Android blocks sideloaded apps that ask for notification access, so this install does not request it. Pairing, files, and photos still work.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                SecondaryActionButton(
-                    text = "Open app info",
-                    onClick = onOpenAppInfo,
-                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

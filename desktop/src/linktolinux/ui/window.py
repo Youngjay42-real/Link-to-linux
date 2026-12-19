@@ -10,6 +10,14 @@ import webbrowser
 from urllib.parse import urlencode
 from typing import TYPE_CHECKING, Any
 
+from linktolinux.ui.adw_compat import (
+    add_narrow_breakpoint,
+    make_navigation_page,
+    make_page_switcher,
+    make_split_view,
+    make_switch_row,
+    make_toolbar_view,
+)
 from linktolinux.ui.app_window import AppStreamWindow
 from linktolinux.ui.phone_window import PhoneWindow
 
@@ -185,7 +193,13 @@ class LinkToLinuxWindow:
         if self.window is not None:
             self.window.present()
             return
+        try:
+            self._build_window(application)
+        except Exception as error:
+            _LOGGER.exception("The desktop window could not open")
+            self._present_startup_error(application, error)
 
+    def _build_window(self, application: Any) -> None:
         self.window = Adw.ApplicationWindow(application=application)
         self.window.connect("close-request", self._on_close_request)
         self.window.set_title("Link to Linux")
@@ -201,18 +215,17 @@ class LinkToLinuxWindow:
         self._add_pages()
         self.stack.connect("notify::visible-child-name", self._on_visible_page_changed)
 
-        sidebar_toolbar = Adw.ToolbarView()
+        sidebar_toolbar = make_toolbar_view()
         sidebar_header = Adw.HeaderBar()
         sidebar_header.set_title_widget(Gtk.Label(label="Link to Linux"))
         sidebar_toolbar.add_top_bar(sidebar_header)
-        self._sidebar_switcher = Adw.ViewSwitcherSidebar()
-        self._sidebar_switcher.set_stack(self.stack)
+        self._sidebar_switcher = make_page_switcher(self.stack, _PAGE_META)
         sidebar_toolbar.set_content(self._sidebar_switcher)
-        sidebar_page = Adw.NavigationPage(title="Link to Linux", tag="sidebar")
+        sidebar_page = make_navigation_page("Link to Linux", "sidebar")
         sidebar_page.set_child(sidebar_toolbar)
         sidebar_page.set_size_request(220, -1)
 
-        content_toolbar = Adw.ToolbarView()
+        content_toolbar = make_toolbar_view()
         content_header = Adw.HeaderBar()
         self._window_title = Adw.WindowTitle(title="Home", subtitle=_PAGE_SUBTITLES["home"])
         content_header.set_title_widget(self._window_title)
@@ -223,21 +236,17 @@ class LinkToLinuxWindow:
         content_header.pack_start(self._sidebar_button)
         content_toolbar.add_top_bar(content_header)
         content_toolbar.set_content(self.stack)
-        self._content_page = Adw.NavigationPage(title="Home", tag="content")
+        self._content_page = make_navigation_page("Home", "content")
         self._content_page.set_child(content_toolbar)
 
-        self._split_view = Adw.NavigationSplitView()
+        self._split_view = make_split_view()
         self._split_view.set_min_sidebar_width(220)
         self._split_view.set_max_sidebar_width(280)
         self._split_view.set_sidebar_width_fraction(0.28)
         self._split_view.set_sidebar(sidebar_page)
         self._split_view.set_content(self._content_page)
         self._split_view.connect("notify::collapsed", lambda *_args: self._sync_sidebar_button())
-
-        breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 520sp"))
-        breakpoint.add_setter(self._split_view, "collapsed", True)
-        breakpoint.add_setter(self._sidebar_switcher, "mode", Adw.SidebarMode.PAGE)
-        self.window.add_breakpoint(breakpoint)
+        add_narrow_breakpoint(self.window, self._split_view, self._sidebar_switcher)
 
         self.window.set_content(self._split_view)
         self.window.present()
@@ -251,6 +260,26 @@ class LinkToLinuxWindow:
             self._clipboard.connect("changed", self._on_local_clipboard_changed)
 
         self.model.update_checker.start_periodic_checks(self)
+
+    def _present_startup_error(self, application: Any, error: Exception) -> None:
+        """Show why the window failed instead of leaving a blank desktop window."""
+        window = Adw.ApplicationWindow(application=application)
+        window.set_title("Link to Linux")
+        window.set_default_size(520, 240)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for edge in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{edge}")(24)
+        title = Gtk.Label(label="Link to Linux could not open")
+        title.add_css_class("title-2")
+        title.set_wrap(True)
+        detail = Gtk.Label(label=str(error) or error.__class__.__name__)
+        detail.set_wrap(True)
+        detail.set_xalign(0)
+        box.append(title)
+        box.append(detail)
+        window.set_content(box)
+        window.present()
+        self.window = window
 
     def _on_visible_page_changed(self, _stack: Any, _property: Any) -> None:
         name = self.stack.get_visible_child_name() if self.stack is not None else "home"
@@ -291,7 +320,7 @@ class LinkToLinuxWindow:
             return True
         palette = Adw.Window(transient_for=self.window, modal=True, title="Commands")
         palette.set_default_size(540, 460)
-        toolbar = Adw.ToolbarView()
+        toolbar = make_toolbar_view()
         toolbar.add_top_bar(Adw.HeaderBar())
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         for edge in ("top", "bottom", "start", "end"):
@@ -713,11 +742,19 @@ class LinkToLinuxWindow:
         detail = Gtk.Label(xalign=0)
         detail.add_css_class("dim-label")
         detail.set_wrap(True)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.set_halign(Gtk.Align.START)
+        cancel.connect("clicked", lambda _button: self._cancel_active_transfer())
         content.append(title)
         content.append(bar)
         content.append(detail)
+        content.append(cancel)
         frame.set_visible(False)
-        return {"frame": frame, "title": title, "bar": bar, "detail": detail}
+        return {"frame": frame, "title": title, "bar": bar, "detail": detail, "cancel": cancel}
+
+    def _cancel_active_transfer(self) -> None:
+        if self.model.pairing_server.cancel_active_transfer():
+            self._apply_transfer_progress(None)
 
     def _on_transfer_progress(self, snapshot: dict | None) -> None:
         if GLib is not None:
@@ -807,7 +844,7 @@ class LinkToLinuxWindow:
         picture.set_content_fit(Gtk.ContentFit.CONTAIN)
         viewer = Adw.Window(transient_for=self.window, title=preview.get("filename", "Phone photo"))
         viewer.set_default_size(900, 700)
-        toolbar = Adw.ToolbarView()
+        toolbar = make_toolbar_view()
         header = Adw.HeaderBar()
         close_button = Gtk.Button.new_from_icon_name("window-close-symbolic")
         close_button.set_tooltip_text("Close image viewer")
@@ -3113,6 +3150,8 @@ class LinkToLinuxWindow:
             def chosen(native: Any, response: int) -> None:
                 if response == Gtk.ResponseType.ACCEPT:
                     files = native.get_files()
+                    fresh: list[str] = []
+                    repeats: list[tuple[str, str]] = []
                     for index in range(files.get_n_items()):
                         selected = files.get_item(index)
                         path = None
@@ -3126,11 +3165,16 @@ class LinkToLinuxWindow:
                         if not path:
                             queue_status.set_text("Choose files stored on this computer.")
                             continue
-                        try:
-                            self.model.pairing_server.queue_desktop_file(path)
-                        except (OSError, ValueError) as error:
-                            queue_status.set_text(str(error))
-                    self._refresh_page("files")
+                        reason = self.model.pairing_server.desktop_file_repeat_reason(path)
+                        if reason:
+                            repeats.append((path, reason))
+                        else:
+                            fresh.append(path)
+                    self._queue_desktop_paths(fresh, queue_status)
+                    if repeats:
+                        self._confirm_repeat_desktop_files(repeats, queue_status)
+                    elif fresh:
+                        self._refresh_page("files")
                 native.destroy()
 
             dialog.connect("response", chosen)
@@ -3222,6 +3266,36 @@ class LinkToLinuxWindow:
                 content.append(open_button)
             page.append(frame)
         return self._scroll(page)
+
+    def _queue_desktop_paths(self, paths: list[str], queue_status: Any) -> None:
+        for path in paths:
+            try:
+                self.model.pairing_server.queue_desktop_file(path)
+            except (OSError, ValueError) as error:
+                queue_status.set_text(str(error))
+
+    def _confirm_repeat_desktop_files(self, repeats: list[tuple[str, str]], queue_status: Any) -> None:
+        names = []
+        for path, reason in repeats:
+            label = path.rsplit("/", 1)[-1]
+            names.append(f"{label} ({'already selected' if reason == 'queued' else 'already sent'})")
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Send these files again?")
+        dialog.set_detail("\n".join(names))
+        dialog.set_buttons(["Don't send", "Send again"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def decided(source: Any, result: Any) -> None:
+            try:
+                choice = source.choose_finish(result)
+            except Exception:
+                choice = 0
+            if choice == 1:
+                self._queue_desktop_paths([path for path, _reason in repeats], queue_status)
+            self._refresh_page("files")
+
+        dialog.choose(self.window, None, decided)
 
     def _photos_page(self) -> Any:
         page, _ = self._page("Photos", "Find and browse phone photos over the encrypted connection.")
@@ -3533,9 +3607,9 @@ class LinkToLinuxWindow:
             title="Notification sync",
             description="Opt-in forwarding of app name, title, and text while this desktop app is open.",
         )
-        enabled = Adw.SwitchRow(
-            title="Enable notification synchronization",
-            subtitle="Also enable sharing and notification access on Android.",
+        enabled = make_switch_row(
+            "Enable notification synchronization",
+            "Also enable sharing and notification access on Android.",
         )
         enabled.set_active(self.model.notification_service.filter.enabled)
         enabled.connect("notify::active", lambda row, _pspec: self.model.set_notifications_enabled(row.get_active()))
@@ -3606,9 +3680,9 @@ class LinkToLinuxWindow:
             empty.add_prefix(Gtk.Image.new_from_icon_name("preferences-system-notifications-symbolic"))
             apps.add(empty)
         for app_name in app_names:
-            row = Adw.SwitchRow(
-                title=app_name,
-                subtitle="Notifications shown" if app_name not in self.model.settings.muted_notification_apps else "Muted on this desktop",
+            row = make_switch_row(
+                app_name,
+                "Notifications shown" if app_name not in self.model.settings.muted_notification_apps else "Muted on this desktop",
             )
             row.set_active(app_name not in self.model.settings.muted_notification_apps)
             row.connect(
@@ -3648,9 +3722,9 @@ class LinkToLinuxWindow:
             title="Text clipboard",
             description="Share plain text only when enabled on both devices. Limit is 64 KB.",
         )
-        enabled = Adw.SwitchRow(
-            title="Enable clipboard sharing",
-            subtitle="Desktop copies sync while the phone is connected.",
+        enabled = make_switch_row(
+            "Enable clipboard sharing",
+            "Desktop copies sync while the phone is connected.",
         )
         enabled.set_active(self.model.clipboard_service.enabled)
         enabled.connect("notify::active", self._clipboard_switch_changed)
@@ -3820,9 +3894,9 @@ class LinkToLinuxWindow:
             title="Phone control",
             description=self.model.remote_input.description,
         )
-        enabled = Adw.SwitchRow(
-            title="Allow remote input from the paired phone",
-            subtitle="Starts disabled. Turn on before using Remote on Android.",
+        enabled = make_switch_row(
+            "Allow remote input from the paired phone",
+            "Starts disabled. Turn on before using Remote on Android.",
         )
         enabled.set_active(self.model.settings.remote_input_enabled and available)
         enabled.set_sensitive(available)

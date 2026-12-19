@@ -310,15 +310,31 @@ def detect_capabilities() -> DesktopCapabilities:
 
         virtual = "ready (Mutter virtual monitor)" if mutter_screencast_available() else "Mutter ScreenCast unavailable"
     elif desktop == "kde":
-        virtual = "unsupported on Wayland session"
+        from linktolinux.services.portal_display import portal_virtual_available
+
+        virtual = "ready (desktop portal)" if portal_virtual_available() else "desktop portal cannot add a monitor"
     elif desktop == "wayland":
-        virtual = "ready (wlr-randr)" if shutil.which("wlr-randr") else "unsupported compositor"
+        from linktolinux.services.portal_display import portal_virtual_available
+
+        if shutil.which("wlr-randr"):
+            virtual = "ready (wlr-randr)"
+        elif portal_virtual_available():
+            virtual = "ready (desktop portal)"
+        else:
+            virtual = "unsupported compositor"
     else:
         virtual = "unsupported"
     from linktolinux.services.gnome_display import pipewire_jpeg_available
 
     if desktop == "gnome" and pipewire_jpeg_available():
         capture = "ready (PipeWire)"
+    elif desktop != "x11":
+        from linktolinux.services.portal_display import portal_monitor_available
+
+        if portal_monitor_available():
+            capture = "ready (desktop portal)"
+        else:
+            capture = "desktop portal cannot share the screen"
     elif _module_available("mss"):
         capture = "ready"
     else:

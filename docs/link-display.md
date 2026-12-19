@@ -9,7 +9,7 @@ cloud account, subscription or extra listening port.
 | Mode | What it does | How it works |
 |---|---|---|
 | **Extend display** | Adds a real second Linux monitor and sends only that monitor to the phone. | The desktop asks the compositor for a separate output. GNOME Wayland uses Mutter `RecordVirtual`, which creates a `Meta-*` monitor once PipeWire fixes its size. Hyprland uses `hyprctl`, sway uses `swaymsg`, X11 uses `xrandr` when a virtual head exists, and other wlroots sessions use an existing headless output. The phone's Desktop viewer shows that output. Closing the session removes it and restores the previous layout. |
-| **Mirror Linux** | Sends this desktop's screen to the phone. | On GNOME Wayland the built-in monitor is captured with Mutter `RecordMonitor` and PipeWire. Other sessions use `mss`. Frames are JPEG on the paired TLS side channel. |
+| **Mirror Linux** | Sends this desktop's screen to the phone. | On GNOME Wayland the built-in monitor is captured with Mutter `RecordMonitor` and PipeWire. Other Wayland desktops use the screen-cast portal. X11 uses `mss`. Frames are JPEG on the paired TLS side channel. |
 | **Mirror Android** | Shows the phone screen or one chosen app in its own desktop window. | Phone `MediaProjection` → hardware `MediaCodec` H.264 encoder → GStreamer `avdec_h264` on the desktop → GTK window. Android single-app capture keeps the phone usable for other apps. |
 | **Remote desktop** | Runs this Linux desktop from the phone. | The phone's **Remote** page sends touchpad, direct-touch, scroll and keyboard events to the desktop input backend (`xdotool` on X11, `ydotool` on Wayland). |
 
@@ -82,11 +82,11 @@ edge at 1600 px for the phone-to-desktop path.
 
 | Environment | Extend display | Mirror Linux | Mirror Android | Remote desktop |
 |---|---|---|---|---|
-| Hyprland | Supported via headless output when `hyprctl` is present. Not re-tested on this machine. | Supported when `mss` can see the output | Supported | Phone → Linux touchpad; desktop → phone control needs phone permission |
-| sway / wlroots | Supported via headless output when `swaymsg` or an existing headless output is present. Not re-tested on this machine. | Supported when `mss` can see the output | Supported | Same |
+| Hyprland | Supported via headless output when `hyprctl` is present. Not re-tested on this machine. | Uses the desktop portal monitor share on Wayland. `mss` is not used there, because it returns a black frame. | Supported | Phone → Linux touchpad. Desktop control of the phone is off in this release. |
+| sway / wlroots | Supported via headless output when `swaymsg` or an existing headless output is present. Not re-tested on this machine. | Uses the desktop portal monitor share on Wayland. `mss` is not used there, because it returns a black frame. | Supported | Same |
 | X11, including XFCE, Cinnamon, MATE, Budgie, LXQt, and Xorg sessions of GNOME or KDE | Same xrandr path. Needs a virtual output such as `VirtualHeads` or evdi. `xrandr` being installed is not enough. | Supported when `mss` can read the X screen | Supported | Supported with `xdotool` |
 | GNOME on Wayland | Verified on GNOME Shell 50.1 / Ubuntu Wayland: Mutter adds `Meta-0` as its own monitor. Left, right, above and below work. Scale is limited to the values Mutter lists. Making the virtual monitor primary is refused because that request restarted the shell. | Verified on the same session with PipeWire `RecordMonitor`. `mss` returned a black frame, so it is not used here. | Supported through the existing MediaProjection path. The desktop window was not re-tested with a phone attached. | Needs `ydotool` and its user service. Not re-tested in this pass. |
-| KDE Plasma on Wayland | Unsupported. The page says so. Mirroring is not substituted. | Not tested on KDE | Not tested on KDE | Needs `ydotool` |
+| KDE Plasma on Wayland | Uses the desktop portal virtual screen-cast source when Plasma offers one. The portal may ask once for permission. Not re-tested on a KDE machine in this pass. | Uses the desktop portal monitor share. `mss` is not used, because it returns a black frame on Wayland. | Supported through the existing MediaProjection path. | Needs `ydotool`. Desktop control of the phone is off in this release. |
 
 Wired connections use Android USB tethering (or Ethernet) over the same TLS
 session. The phone does not need USB debugging or ADB.
@@ -112,8 +112,9 @@ stays at 30 fps and 4 Mbps. The resolution stays at the chosen profile.
 - All streams and controls use the paired TLS connection and existing
   certificate pinning.
 - Phone capture starts only after the user accepts Android's prompt.
-- Desktop control of the phone is off by default and needs explicit approval on
-  the phone plus the accessibility service.
+- Desktop control of the phone is off in this release. The 1.3.1 APK does not
+  declare the accessibility service, because Play Protect blocks sideloaded
+  apps that request it.
 - The virtual monitor is removed when the viewer closes, when the desktop app
   closes, or when the session is disconnected.
 - No screen contents, telemetry or device identifiers are uploaded anywhere.
@@ -121,12 +122,14 @@ stays at 30 fps and 4 Mbps. The resolution stays at the chosen profile.
 ## Known limitations
 
 - Desktop-to-phone video is JPEG. GNOME Wayland encodes it from the PipeWire
-  stream. Other desktops still use `mss` and Pillow. There is no hardware
-  H.264 or HEVC encode on this path, and desktop audio is not sent to the phone.
+  stream. Other Wayland desktops use the screen-cast portal. X11 uses `mss`
+  and Pillow. There is no hardware H.264 or HEVC encode on this path, and
+  desktop audio is not sent to the phone.
 - Only H.264 is implemented for phone-to-desktop video. HEVC, VP8, VP9 and AV1
   are disabled in the codec list and labelled as unavailable.
-- KDE Plasma on Wayland still cannot add a virtual monitor from this app.
-  Extend stays disabled there instead of falling back to mirroring.
+- KDE Plasma on Wayland can add a virtual monitor only when the desktop portal
+  offers a virtual screen-cast source. If that source is missing, Extend stays
+  disabled instead of falling back to a black mirror.
 - GNOME cannot make the Link Display monitor the primary display. The built-in
   screen stays primary.
 - GNOME only applies scaling values Mutter reports for the new monitor.

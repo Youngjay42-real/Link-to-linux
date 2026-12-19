@@ -725,6 +725,7 @@ fun TransferProgressItem(
     transferredBytes: Long,
     totalBytes: Long,
     startedAtMillis: Long,
+    onCancel: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     AppCard(modifier = modifier) {
@@ -794,6 +795,11 @@ fun TransferProgressItem(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        if (onCancel != null) {
+            OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
+                Text("Cancel")
+            }
         }
     }
 }

@@ -175,7 +175,8 @@ class DesktopMirrorSenderSession:
             if self.frame_source is None and self.region is None:
                 from linktolinux.services.virtual_display import detect_desktop
 
-                if detect_desktop() == "gnome":
+                desktop = detect_desktop()
+                if desktop == "gnome":
                     from linktolinux.services.gnome_display import GnomeCast
 
                     owned_cast = GnomeCast()
@@ -186,6 +187,25 @@ class DesktopMirrorSenderSession:
                         owned_cast = None
                         return
                     self.frame_source = owned_cast.grab
+                elif desktop != "x11":
+                    from linktolinux.services.portal_display import PortalCast, portal_monitor_available
+
+                    if portal_monitor_available():
+                        owned_cast = PortalCast()
+                        opened, reason = owned_cast.start_monitor(self.target_width, self.target_height, self.profile)
+                        if not opened:
+                            self._send_event({"kind": "control.error", "message": reason})
+                            owned_cast.stop()
+                            owned_cast = None
+                            return
+                        self.frame_source = owned_cast.grab
+                    else:
+                        # mss returns a black frame on Wayland, including KDE Plasma.
+                        self._send_event({
+                            "kind": "control.error",
+                            "message": "This Wayland desktop needs the screen-cast portal to share the screen.",
+                        })
+                        return
             if stream is not None and self._on_input is not None:
                 threading.Thread(
                     target=self._read_input,
@@ -260,8 +280,8 @@ class DesktopMirrorSenderSession:
                 spent = time.monotonic() - started
                 if spent < frame_interval:
                     time.sleep(frame_interval - spent)
-        except Exception:
-            pass
+        except Exception as error:
+            self._send_event({"kind": "control.error", "message": str(error) or "Screen sharing stopped."})
         finally:
             if owned_cast is not None:
                 owned_cast.stop()

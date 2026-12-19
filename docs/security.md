@@ -16,11 +16,11 @@
 ## Feature permissions
 
 - Photo browsing uses Android media permissions.
-- Notification forwarding and media-session access require Android Notification access. Forwarding notification content is separately opt-in in the app.
+- This release does not request Android Notification access or the accessibility service. Play Protect blocks sideloaded apps that declare those services. Notification forwarding, media controls, and desktop control of the phone are off in this install.
 - Clipboard sharing is opt-in on both devices.
 - Remote input is disabled by default and must be enabled on the desktop. The server validates each action and restricts keys and text length before calling the local input tool. On Wayland, ydotool requires a daemon with access to `/dev/uinput`; granting that access can permit system-wide input injection, so use the distribution's documented setup and never run Link to Linux as root.
 - Screen sharing is off until the desktop switch is turned on. Android then shows the system capture consent. The phone sends bounded JPEG video and, if allowed, 48 kHz stereo PCM app audio on a second TLS connection to the same desktop, checked against the paired certificate fingerprint. Nothing is recorded or saved. On Android 14 and newer the user can grant a single app instead of the whole display.
-- Desktop control is off by default. It needs the Link to Linux accessibility service enabled in Android settings and the Allow desktop control switch in the phone's Display page. Incoming actions are validated, coordinates are clamped to the real display, text and key input are allowlisted, and events are rate limited. The service performs requested gestures and reads only the focused text field when text is edited; it does not send screen content.
+- Desktop control is off in this release. The APK does not declare the accessibility service.
 - App audio uses Android's playback capture. Apps that opt out of capture are not heard on the desktop, and the phone keeps a foreground notification while sharing.
 - The phone's installed-app list is only sent when the desktop Apps page requests it. Each page carries small, size-capped entries, and the desktop validates package names, labels, and icons before showing them. Remote app launch accepts only package names the phone itself reported; when Android blocks a background start, the phone posts a tap-to-open notification rather than bypassing its restrictions.
 - Normal file transfers are limited by available storage and platform file accounting, reserve desktop free space while receiving, and verify the received content with SHA-256 before completing. Transient image previews retain a 32 MB cap. A successful transfer shows the verified digest.

@@ -22,8 +22,33 @@ def main() -> None:
         return
     try:
         LinkToLinuxWindow(app).start()
-    except RuntimeError as error:
+    except Exception as error:
+        _show_startup_error(error)
         raise SystemExit(str(error)) from error
+
+
+def _show_startup_error(error: Exception) -> None:
+    """Keep a failed launch from looking like a blank window."""
+    import traceback
+    from pathlib import Path
+
+    log_dir = Path.home() / ".cache" / "linktolinux"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "launch.log"
+    log_path.write_text(traceback.format_exc(), encoding="utf-8")
+    message = f"Link to Linux could not open.\n\n{error}\n\nDetails: {log_path}"
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk
+
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Link to Linux could not open")
+        dialog.set_detail(message)
+        dialog.show()
+    except Exception:
+        print(message, file=__import__("sys").stderr)
 
 
 if __name__ == "__main__":
